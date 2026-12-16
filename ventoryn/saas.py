@@ -303,6 +303,10 @@ class SaasConfig:
     #: range, rejected outside it.
     wallet_topup_min_cents: int = 500
     wallet_topup_max_cents: int = 50000
+    #: Where owner-uploaded MP4s are stored (VENTORYN_VIDEO_UPLOAD_DIR).
+    #: Empty = reports/uploads/videos/ under the repo (gitignored,
+    #: never served statically — owner-only route reads them back).
+    video_upload_dir: str = ""
 
     @classmethod
     def from_env(cls, env: dict | None = None) -> "SaasConfig":
@@ -364,6 +368,7 @@ class SaasConfig:
                 env.get("VENTORYN_WALLET_TOPUP_MIN_CENTS"), 500),
             wallet_topup_max_cents=_safe_int(
                 env.get("VENTORYN_WALLET_TOPUP_MAX_CENTS"), 50000),
+            video_upload_dir=env.get("VENTORYN_VIDEO_UPLOAD_DIR", "").strip(),
         )
 
     def app_registered(self, kind: str) -> bool:
@@ -814,6 +819,18 @@ CREATE TABLE IF NOT EXISTS saas_video_reviews (
     status TEXT NOT NULL,
     decided_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS saas_uploaded_videos (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    site_id TEXT NOT NULL,
+    original_name TEXT NOT NULL DEFAULT '',
+    stored_name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    content_type TEXT NOT NULL DEFAULT 'video/mp4',
+    sha256 TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'upload',
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS saas_video_ad_jobs (
     id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL,
@@ -997,6 +1014,9 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # orphaned by a mid-job server restart. '' for every legacy
     # (credits-charged) job — it never reserves a wallet hold.
     ("saas_jobs", "wallet_reservation_id", "TEXT NOT NULL DEFAULT ''"),
+    # Owner-uploaded MP4s (ventoryn/video_uploads.py): a social draft
+    # may carry one uploaded video; '' = a plain text/link draft.
+    ("saas_social_drafts", "uploaded_video_id", "TEXT NOT NULL DEFAULT ''"),
 )
 
 #: Admin login rate limit: this many wrong guesses lock the login
@@ -1061,9 +1081,12 @@ CONNECTION_SCOPES: dict[str, str] = {
     # Reddit OAuth: post + reply, read the identity the post goes
     # out under. Never DMs, never account settings.
     "reddit": "submit read identity",
-    # X OAuth 2.0: post + read. Never DMs (X has no DM scope in the
-    # free tier and Axionory never asks for it).
-    "x": "tweet.read tweet.write users.read offline.access",
+    # X OAuth 2.0: post + read + upload media for a video post the
+    # owner approved (media.write). Never DMs (X has no DM scope in
+    # the free tier and Axionory never asks for it). A connection made
+    # before media.write was added must be reconnected once before a
+    # video can post; text posts keep working on the old grant.
+    "x": "tweet.read tweet.write users.read media.write offline.access",
     # Facebook: list Pages, read engagement, publish to a Page.
     # No comment/reply permission — the pilot posts only.
     "facebook": "pages_show_list pages_read_engagement pages_manage_posts",
@@ -1095,7 +1118,8 @@ CONNECTION_CONSENT: dict[str, str] = {
                "It cannot send direct messages, change your account "
                "settings, or do anything else on Reddit. Nothing is "
                "published without your approval first."),
-    "x": ("Axionory can post and reply on X as you. It cannot send "
+    "x": ("Axionory can post and reply on X as you, and upload a "
+          "video you approved so it can attach to that post. It cannot send "
           "direct messages, change your account settings, or do "
           "anything else on X. Nothing is published without your "
           "approval first. X's API is paid and rate-limited, so "
@@ -1282,6 +1306,13 @@ class SaasStore:
             row = self._conn.execute(
                 "SELECT * FROM saas_accounts WHERE google_sub = ?",
                 (google_sub,)).fetchone()
+        return _row_dict(row) if row else None
+
+    def get_account_by_email(self, email: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM saas_accounts WHERE lower(email) = ?",
+                ((email or "").strip().lower(),)).fetchone()
         return _row_dict(row) if row else None
 
     def get_account_by_stripe_customer(self, customer_id: str) -> dict | None:
@@ -3153,13 +3184,16 @@ class SaasStore:
     # A draft is never posted by creating it — only an explicit, separate
     # approve action (post_to_x) calls the provider. Compose != approve.
     def create_social_draft(self, site_id: str, kind: str, text: str,
-                            link_url: str = "", campaign_id: str = "") -> dict:
+                            link_url: str = "", campaign_id: str = "",
+                            uploaded_video_id: str = "") -> dict:
         draft_id = _new_id()
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO saas_social_drafts (id, site_id, kind, text,"
-                " link_url, campaign_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (draft_id, site_id, kind, text, link_url, campaign_id, _iso(_now())))
+                " link_url, campaign_id, uploaded_video_id, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (draft_id, site_id, kind, text, link_url, campaign_id,
+                 uploaded_video_id, _iso(_now())))
         return self.get_social_draft(draft_id)
 
     # -- competitor tracking (Holo gap 3) ---------------------------------
@@ -3364,6 +3398,18 @@ class SaasStore:
                 " WHERE id = ? AND status IN ('pending', 'scheduled', 'held')",
                 (_iso(_now()), draft_id))
 
+    def requeue_draft(self, draft_id: str, when_iso: str, note: str) -> None:
+        """Keep an approved draft queued for a later retry, with the
+        reason it could not go out (X balance zero, posting paused).
+        Unlike hold_draft this is not terminal: the draft stays
+        'scheduled' and the posting run tries again at when_iso."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE saas_social_drafts SET status = 'scheduled',"
+                " scheduled_for = ?, note = ? WHERE id = ?"
+                " AND status IN ('scheduled', 'held')",
+                (when_iso, note[:300], draft_id))
+
     def hold_draft(self, draft_id: str, note: str) -> None:
         with self._lock, self._conn:
             self._conn.execute(
@@ -3407,9 +3453,66 @@ class SaasStore:
             cur = self._conn.execute(
                 "UPDATE saas_social_drafts SET status = ?, signature_tag = ?,"
                 " tweet_id = ?, decided_at = ?"
-                " WHERE id = ? AND status IN ('pending', 'scheduled')",
+                " WHERE id = ? AND status IN ('pending', 'scheduled', 'held')",
                 (status, signature_tag, tweet_id, _iso(_now()), draft_id))
         return cur.rowcount > 0
+
+    # -- uploaded videos (owner MP4s, approval-first posting) -------------
+    # Metadata only; the file itself lives in the upload folder under
+    # its generated stored_name (ventoryn/video_uploads.py). A video
+    # row never publishes anything — its draft does, after approval.
+    def create_uploaded_video(self, account_id: str, site_id: str, *,
+                              original_name: str, stored_name: str,
+                              size_bytes: int, content_type: str,
+                              sha256: str, source: str = "upload") -> dict:
+        video_id = _new_id()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO saas_uploaded_videos (id, account_id, site_id,"
+                " original_name, stored_name, size_bytes, content_type,"
+                " sha256, source, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (video_id, account_id, site_id, original_name[:200],
+                 stored_name, int(size_bytes), content_type, sha256,
+                 source, _iso(_now())))
+        return self.get_uploaded_video(video_id)
+
+    def get_uploaded_video(self, video_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM saas_uploaded_videos WHERE id = ?",
+                (video_id,)).fetchone()
+        return _row_dict(row) if row else None
+
+    def list_uploaded_videos(self, account_id: str,
+                             limit: int = 50) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM saas_uploaded_videos WHERE account_id = ?"
+                " ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (account_id, limit)).fetchall()
+        return [_row_dict(r) for r in rows]
+
+    def uploaded_video_by_sha256(self, account_id: str, site_id: str,
+                                 sha256: str) -> dict | None:
+        """The same file already imported/uploaded for this site, if
+        any — the import script uses it to stay idempotent."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM saas_uploaded_videos WHERE account_id = ?"
+                " AND site_id = ? AND sha256 = ?"
+                " ORDER BY created_at LIMIT 1",
+                (account_id, site_id, sha256)).fetchone()
+        return _row_dict(row) if row else None
+
+    def draft_for_uploaded_video(self, video_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM saas_social_drafts"
+                " WHERE uploaded_video_id = ?"
+                " ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (video_id,)).fetchone()
+        return _row_dict(row) if row else None
 
     # -- newsletters (draft-first, approval-gated sending) ------------------
     # A newsletter is never sent by creating it — only an explicit,
@@ -4269,6 +4372,9 @@ X_AUTH_URL = "https://twitter.com/i/oauth2/authorize"
 X_TOKEN_URL = "https://api.twitter.com/2/oauth2/token"
 X_USERINFO_URL = "https://api.twitter.com/2/users/me"
 X_POST_URL = "https://api.twitter.com/2/tweets"
+#: Chunked media upload (INIT/APPEND/FINALIZE/STATUS) for a video
+#: post. Needs the media.write scope on the connection's grant.
+X_MEDIA_UPLOAD_URL = "https://api.twitter.com/2/media/upload"
 #: Reported, not independently verified against an official source —
 #: see docs/implementation/X_API_VERIFICATION.md. Used only to size
 #: the conservative monthly spend cap (SaasConfig.x_monthly_budget_usd)
@@ -4446,12 +4552,167 @@ def x_account_summary(access_token: str, urlopen=None) -> dict | None:
     }
 
 
-def x_post(access_token: str, text: str, urlopen=None) -> dict:
-    """POST one tweet. Returns {"data": {"id": ..., "text": ...}}.
-    Raises SaasError on any failure — a raised error is never treated
-    as "posted" by the caller."""
+class XApiError(SaasError):
+    """An X API failure with its HTTP status, so the caller can tell
+    a blocked-but-queued state (402 zero balance, 403 missing media
+    scope) from a real failure. The detail is X's own error text,
+    truncated — never a token."""
+
+    def __init__(self, message: str, status: int = 0, detail: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.detail = detail
+
+
+def _x_api_error(exc: Exception, what: str) -> XApiError:
+    status = int(getattr(exc, "code", 0) or 0)
+    detail = ""
+    read = getattr(exc, "read", None)
+    if status and callable(read):
+        try:
+            detail = read().decode("utf-8", errors="replace")[:500]
+        except Exception:  # noqa: BLE001 - detail is best-effort
+            detail = ""
+    suffix = f"HTTP {status}" if status else str(exc)
+    return XApiError(f"X did not accept {what} ({suffix})",
+                     status=status, detail=detail)
+
+
+def x_blocked_reason(exc: Exception) -> str | None:
+    """A plain-language reason when X refused for a state the owner
+    can fix and the draft must stay queued (never fake success):
+    zero API balance, or a grant without media upload permission.
+    None for any other failure."""
+    status = int(getattr(exc, "status", 0) or 0)
+    haystack = f"{exc} {getattr(exc, 'detail', '')}".lower()
+    if status == 402 or any(w in haystack for w in (
+            "credits", "balance", "payment required", "insufficient")):
+        return ("Blocked: the X API balance is empty, so X refused the "
+                "post. Top up X API credits in console.x.com and set "
+                "VENTORYN_X_CREDITS_AVAILABLE=1 — this draft stays "
+                "queued and posts after that. Nothing was posted.")
+    if status == 403 and any(w in haystack for w in (
+            "scope", "media", "permission", "not authorized",
+            "unauthorized")):
+        return ("Blocked: this X connection was made before video "
+                "upload permission (media.write) existed. Reconnect X "
+                "for this website once to grant it — this draft stays "
+                "queued and posts after that. Nothing was posted.")
+    return None
+
+
+def _x_media_call(access_token: str, fields: dict, *,
+                  file_field: tuple[str, bytes] | None = None,
+                  urlopen=None, method: str = "POST",
+                  params: dict | None = None) -> dict:
+    """One chunked-upload call (multipart/form-data, stdlib only)."""
     opener = urlopen or urllib.request.urlopen
-    body = json.dumps({"text": text}).encode("utf-8")
+    url = X_MEDIA_UPLOAD_URL
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    if method == "GET":
+        request = urllib.request.Request(
+            url, method="GET",
+            headers={"Authorization": f"Bearer {access_token}"})
+    else:
+        boundary = "ventoryn-" + secrets.token_hex(16)
+        body = b""
+        for name, value in fields.items():
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f'name="{name}"\r\n\r\n{value}\r\n').encode("utf-8")
+        if file_field is not None:
+            name, data = file_field
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f'name="{name}"; filename="video.mp4"\r\n'
+                     "Content-Type: video/mp4\r\n\r\n").encode("utf-8")
+            body += data + b"\r\n"
+        body += f"--{boundary}--\r\n".encode("utf-8")
+        request = urllib.request.Request(
+            url, data=body, method="POST",
+            headers={"Authorization": f"Bearer {access_token}",
+                     "Content-Type":
+                         f"multipart/form-data; boundary={boundary}"})
+    try:
+        with opener(request) as response:
+            raw = response.read()
+    except Exception as exc:
+        raise _x_api_error(exc, "the video upload")
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise XApiError("X did not accept the video upload "
+                        "(unreadable reply)")
+
+
+def _x_media_id(payload: dict) -> str:
+    data = payload.get("data") or {}
+    return str(data.get("id") or payload.get("media_id_string")
+               or payload.get("media_id") or "")
+
+
+def x_upload_video(access_token: str, path, urlopen=None,
+                   sleep=None) -> str:
+    """Upload one MP4 to X (chunked INIT/APPEND/FINALIZE, then poll
+    STATUS while X processes it). Returns the media id to attach to
+    the post. Raises XApiError on any failure — a raised error is
+    never treated as uploaded by the caller."""
+    path = Path(path)
+    total = path.stat().st_size
+    init = _x_media_call(access_token, {
+        "command": "INIT", "total_bytes": str(total),
+        "media_type": "video/mp4", "media_category": "tweet_video",
+    }, urlopen=urlopen)
+    media_id = _x_media_id(init)
+    if not media_id:
+        raise XApiError("X did not accept the video upload "
+                        "(no media id returned)")
+    segment = 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            _x_media_call(access_token, {
+                "command": "APPEND", "media_id": media_id,
+                "segment_index": str(segment),
+            }, file_field=("media", chunk), urlopen=urlopen)
+            segment += 1
+    final = _x_media_call(access_token, {
+        "command": "FINALIZE", "media_id": media_id}, urlopen=urlopen)
+    # X processes video asynchronously; poll STATUS (bounded) until
+    # it is ready or it says the video failed.
+    wait = sleep or time.sleep
+    for _ in range(60):
+        info = ((final.get("data") or {}).get("processing_info")
+                or final.get("processing_info") or {})
+        state = info.get("state") or ""
+        if state in ("", "succeeded"):
+            return media_id
+        if state == "failed":
+            raise XApiError("X could not process this video, so it "
+                            "was not posted.")
+        wait(min(int(info.get("check_after_secs") or 2), 10))
+        final = _x_media_call(access_token, {}, urlopen=urlopen,
+                              method="GET",
+                              params={"command": "STATUS",
+                                      "media_id": media_id})
+    raise XApiError("X is still processing this video; it was not "
+                    "posted yet. Try again in a few minutes.")
+
+
+def x_post(access_token: str, text: str, urlopen=None,
+           media_id: str = "") -> dict:
+    """POST one tweet, optionally with one uploaded video attached.
+    Returns {"data": {"id": ..., "text": ...}}. Raises XApiError on
+    any failure — a raised error is never treated as "posted" by
+    the caller."""
+    opener = urlopen or urllib.request.urlopen
+    payload: dict = {"text": text}
+    if media_id:
+        payload["media"] = {"media_ids": [str(media_id)]}
+    body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         X_POST_URL, data=body, method="POST",
         headers={"Authorization": f"Bearer {access_token}",
@@ -4460,7 +4721,7 @@ def x_post(access_token: str, text: str, urlopen=None) -> dict:
         with opener(request) as response:
             return json.loads(response.read().decode("utf-8"))
     except Exception as exc:
-        raise SaasError(f"X did not accept the post ({exc})")
+        raise _x_api_error(exc, "the post")
 
 
 def post_to_x(store: SaasStore, config: SaasConfig, account: dict,
@@ -4469,7 +4730,16 @@ def post_to_x(store: SaasStore, config: SaasConfig, account: dict,
     calls the real X post API — creating a draft never posts it, and
     a draft that is not explicitly approved here is never published.
     Enforces the posting gate (check_posting_allowed) and the monthly
-    budget cap before spending anything. Returns (posted, message)."""
+    budget cap before spending anything. Returns (posted, message).
+
+    A draft carrying an uploaded video (uploaded_video_id) uploads
+    the MP4 to X first and attaches it. When X cannot take it yet —
+    zero API balance (VENTORYN_X_CREDITS_AVAILABLE unset, or a real
+    HTTP 402), or a connection granted before media.write existed —
+    the message says Blocked and the caller keeps the draft queued;
+    nothing is ever reported posted that was not. A held video draft
+    may be retried here (its approval already happened); a held
+    text draft may not."""
     allowed, reason = check_posting_allowed(store, account, site_id, "x",
                                             config)
     if not allowed:
@@ -4477,7 +4747,9 @@ def post_to_x(store: SaasStore, config: SaasConfig, account: dict,
     draft = store.get_social_draft(draft_id)
     if draft is None or draft["site_id"] != site_id or draft["kind"] != "x":
         return False, "Draft not found."
-    if draft["status"] not in ("pending", "scheduled"):
+    video_id = draft.get("uploaded_video_id") or ""
+    if draft["status"] not in ("pending", "scheduled") and not (
+            video_id and draft["status"] == "held"):
         return False, f"This draft was already {draft['status']}."
     # Every post costs something on X's pay-per-use API: $0.20 with a
     # link (every Axionory link post), $0.015 without (reported rates,
@@ -4495,6 +4767,28 @@ def post_to_x(store: SaasStore, config: SaasConfig, account: dict,
     connection = store.get_connection(site_id, "x")
     if not connection or connection.get("status") != "connected":
         return False, "X is not connected for this site."
+    video_path = None
+    if video_id:
+        # Fail closed on a known-zero balance instead of uploading
+        # megabytes into a refusal: the operator sets
+        # VENTORYN_X_CREDITS_AVAILABLE=1 after topping up.
+        if not config.x_credits_available:
+            return False, (
+                "Blocked: the X API balance is empty (or not confirmed "
+                "topped up), so this video cannot post yet. Top up X "
+                "API credits in console.x.com and set "
+                "VENTORYN_X_CREDITS_AVAILABLE=1 — this draft stays "
+                "queued and posts after that. Nothing was posted.")
+        from ventoryn import video_uploads
+
+        video = store.get_uploaded_video(video_id)
+        if video is None or video["site_id"] != site_id:
+            return False, "The uploaded video for this draft was not found."
+        video_path = video_uploads.video_file_path(
+            video, video_uploads.upload_dir(config))
+        if video_path is None:
+            return False, ("The uploaded video file is missing on the "
+                           "server, so nothing was posted.")
     # X access tokens live ~2 hours: refresh proactively when the
     # stored one is stale, so a post days after connecting still
     # works. `refreshed` records whether this call already renewed
@@ -4511,11 +4805,25 @@ def post_to_x(store: SaasStore, config: SaasConfig, account: dict,
         site = store.get_site(site_id)
         signed, tag = sign_agent_link(
             draft["link_url"], site_id, site["host"], "x", draft_id, store)
-        text = text.replace(draft["link_url"], signed, 1)
+        if draft["link_url"] in text:
+            text = text.replace(draft["link_url"], signed, 1)
+        elif video_id:
+            # A video post carries its website link under the caption.
+            text = f"{text}\n{signed}"
+
+    def _attempt(token: str) -> dict:
+        media_id = ""
+        if video_path is not None:
+            media_id = x_upload_video(token, video_path, urlopen=urlopen)
+        return x_post(token, text, urlopen=urlopen, media_id=media_id)
+
     try:
-        result = x_post(access_token, text, urlopen=urlopen)
+        result = _attempt(access_token)
     except SaasError as exc:
-        if "401" in str(exc) and not refreshed:
+        blocked = x_blocked_reason(exc)
+        if blocked:
+            return False, blocked
+        if getattr(exc, "status", 0) == 401 and not refreshed:
             # The token lapsed between the freshness check and the
             # post — refresh once and retry exactly once.
             try:
@@ -4524,9 +4832,9 @@ def post_to_x(store: SaasStore, config: SaasConfig, account: dict,
             except SaasError as exc2:
                 return False, str(exc2)
             try:
-                result = x_post(access_token, text, urlopen=urlopen)
+                result = _attempt(access_token)
             except SaasError as exc3:
-                return False, str(exc3)
+                return False, x_blocked_reason(exc3) or str(exc3)
         else:
             return False, str(exc)
     tweet_id = (result.get("data") or {}).get("id", "")

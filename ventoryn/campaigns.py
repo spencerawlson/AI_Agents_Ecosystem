@@ -193,13 +193,30 @@ def reject(store, campaign: dict) -> None:
     store.set_campaign_status(campaign["id"], "rejected")
 
 
+#: How long a blocked video draft waits before the posting run
+#: tries it again (X balance topped up, X reconnected, pause lifted).
+BLOCKED_RETRY_AFTER = timedelta(hours=1)
+
+#: Failure messages that mean "approved, but the channel cannot take
+#: it yet" for a video draft: it stays queued with the reason instead
+#: of being held terminally. Anything else is held as before.
+_BLOCKED_MARKERS = ("blocked:", "paused", "not connected",
+                    "needs reconnecting", "monthly x budget")
+
+
 def post_due(store, config, now: datetime | None = None, *, poster=None) -> list[tuple]:
     """Post every scheduled draft whose date has come. A draft that
-    cannot be posted is held with the reason (no retry loop)."""
+    cannot be posted is held with the reason (no retry loop) — except
+    an approved video draft blocked by a fixable channel state (X
+    balance zero, media scope missing, posting paused, X not
+    connected), which stays queued and retries hourly. While the
+    operator-global agent pause is on, nothing posts at all."""
     from ventoryn.saas import post_to_x
 
     poster = poster or post_to_x
     now = now or datetime.now(timezone.utc)
+    if store.get_global_pause():
+        return []
     done = []
     for d in store.due_scheduled_drafts(now.isoformat()):
         # Bulk runs add non-X drafts (ads, emails) to the same table:
@@ -219,7 +236,12 @@ def post_due(store, config, now: datetime | None = None, *, poster=None) -> list
             continue
         ok, message = poster(store, config, account, d["site_id"], d["id"])
         if not ok:
-            store.hold_draft(d["id"], message)
+            if (d.get("uploaded_video_id")
+                    and any(m in message.lower() for m in _BLOCKED_MARKERS)):
+                store.requeue_draft(
+                    d["id"], (now + BLOCKED_RETRY_AFTER).isoformat(), message)
+            else:
+                store.hold_draft(d["id"], message)
         done.append((d["id"], ok, message))
     return done
 
@@ -242,8 +264,15 @@ def post_preview_html(site: dict, draft: dict, index: int, cid: str) -> str:
         shown = (parsed.netloc + parsed.path).rstrip("/") or draft["link_url"]
         link_line = (f"<p class='v-post-link'>{icon('globe', 14)}"
                      f"<span>{_esc(shown)}</span></p>")
+    video_line = ""
+    if draft.get("uploaded_video_id"):
+        src = f"/videos/{_esc(draft['uploaded_video_id'])}/file"
+        video_line = (f"<video controls preload='metadata' playsinline "
+                      f"src='{src}' style='width:100%;border-radius:12px;"
+                      f"background:#000;max-height:420px'></video>")
     return (f"<div class='card'><h2>Post {index}</h2>"
-            f"<p class='muted'>{_esc(name)} on X</p>"
+            f"<p class='muted'>{_esc(name)} on X"
+            f"{' — uploaded video' if video_line else ''}</p>{video_line}"
             f"<p class='v-post-text'>{_esc(draft['text'])}</p>{link_line}"
             f"<form method='post' action='/campaigns/{cid}/posts/{_esc(draft['id'])}/remove'>"
             f"<button class='btn btn-small' type='submit'>Remove</button></form></div>")
@@ -272,18 +301,30 @@ def proposal_card(store, config, campaign: dict, totp_field: str) -> str:
     who = "Proposed by the autopilot" if campaign["source"] == "autopilot" else "Started by you"
     if campaign.get("source") == "bulk":
         who = "Proposed by a bulk run"
+    is_upload = campaign.get("source") == "upload"
+    if is_upload:
+        who = "Uploaded by you"
     # Bulk runs add ad/email campaigns to the same approvals queue:
     # they are drafts like any other, but they are not X campaigns —
     # no X cost estimate, no X connection warning, and approving them
     # never posts anything to X (post_due holds non-X drafts).
     label = {"x": "X campaign", "ad": "Ad drafts",
              "email": "Email drafts"}.get(platform, f"{platform} drafts")
+    if is_upload:
+        label = "Video post"
     if is_x:
         cost_line = (f"<p class='v-camp-cost'><strong>Cost:</strong> "
                      f"{_esc(describe(est))}</p>")
         approve_note = (f"Approving schedules the posts over {campaign['days']} days; each is "
                         f"posted on its date within this website's monthly X budget.")
         approve_label = "Approve campaign"
+        if is_upload:
+            approve_note = ("Approving posts this video to X (within this "
+                            "website's monthly X budget). If X cannot take "
+                            "it yet — empty API balance, or X needs "
+                            "reconnecting for video permission — it stays "
+                            "queued with the reason, never fake-posted.")
+            approve_label = "Approve & post video"
     else:
         cost_line = ("<p class='v-camp-cost'><strong>Cost:</strong> Bulk drafts — "
                      "generation was charged to the wallet; nothing is posted "
@@ -300,6 +341,8 @@ def proposal_card(store, config, campaign: dict, totp_field: str) -> str:
     summary = (f"{len(drafts)} posts over {campaign['days']} days — "
                f"about ${est['total_usd']:.2f}" if is_x else
                f"{len(drafts)} drafts")
+    if is_upload:
+        summary = f"1 video post — about ${est['total_usd']:.2f}"
     return (
         f"<details class='card v-camp' id='campaign-{cid}'>"
         f"<summary class='v-camp-sum'><span class='v-camp-site'>{_esc(label)} — {host}</span>"

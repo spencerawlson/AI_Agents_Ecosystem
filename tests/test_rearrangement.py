@@ -34,7 +34,8 @@ CUSTOMER_A = ("ada@example.com", "google-sub-ada", "Ada")
 CUSTOMER_B = ("ben@example.com", "google-sub-ben", "Ben")
 ADMIN_PASSWORD = "admin-secret-for-tests"
 
-CUSTOMER_ITEMS = ("Overview", "Websites", "Campaigns", "Approvals",
+CUSTOMER_ITEMS = ("Overview", "Websites", "Campaigns", "Videos",
+                  "Approvals",
                   "Agents", "Analytics", "Customers", "Integrations",
                   "My account")
 ADMIN_ITEMS = ("Live", "Subscribers", "Accounts", "Grants",

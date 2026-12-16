@@ -52,6 +52,7 @@ PLATFORM_ITEMS = (
     ("overview", "Overview", "/ops"),
     ("websites", "Websites", "/portfolio"),
     ("campaigns", "Campaigns", "/campaigns"),
+    ("videos", "Videos", "/videos"),
     ("approvals", "Approvals", "/approvals"),
     ("agents", "Agents", "/agents"),
     ("analytics", "Analytics", "/analytics"),

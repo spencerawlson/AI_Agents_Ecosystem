@@ -285,6 +285,7 @@ def _page(title: str, inner: str, account: dict | None = None,
 
     platform_current = {"account": "my-account",
                         "subscribe": "my-account",
+                        "videos": "videos",
                         "websites": "websites:sub"}.get(current)
     sb = sidebar_html(platform_current, is_operator,
                       pending_approvals=pending_approvals,
@@ -3699,6 +3700,186 @@ funnel counts it. This is the owner-recorded fallback.</p>
             raise HTTPException(404, "post not found")
         store.remove_campaign_draft(draft_id)
         return RedirectResponse(f"/approvals#campaign-{campaign_id}", status_code=303)
+
+    # -- uploaded videos: owner MP4 -> Approvals -> X ------------------------
+    # Uploading publishes nothing: it creates a one-post campaign
+    # proposal that waits in Approvals (2FA approve, like every
+    # campaign). Only then does the existing posting path upload the
+    # video to X. Blocked states (X balance zero, media scope missing,
+    # posting paused) keep the draft queued with the reason.
+    def _videos_page(account, error: str = "", notice: str = "",
+                     status_code: int = 200):
+        from ventoryn import video_uploads as _vu
+
+        sites = store.list_sites(account["id"])
+        hosts = {s_["id"]: (s_["host"] or s_["url"]) for s_ in sites}
+        err = (f"<div class='card'><p><strong>{esc(error)}</strong></p></div>"
+               if error else "")
+        note = (f"<div class='card'><p>{esc(notice)}</p></div>"
+                if notice else "")
+        if sites:
+            opts = "".join(
+                f"<option value='{esc(s_['id'])}'>{esc(hosts[s_['id']])}</option>"
+                for s_ in sites)
+            form = (
+                "<div class='card'><h2>Upload a video</h2>"
+                "<p class='muted'>An MP4 (up to "
+                f"{_vu.MAX_VIDEO_LABEL}) for one of your websites, with the "
+                "caption it should post with on X. Uploading posts "
+                "nothing — the video waits in <a href='/approvals'>"
+                "Approvals</a> for your sign-off first.</p>"
+                "<form method='post' action='/videos' "
+                "enctype='multipart/form-data' class='v-upload-form'>"
+                f"<label>Website<select name='site_id'>{opts}</select></label>"
+                "<label>MP4 video<input type='file' name='video' "
+                "accept='video/mp4,.mp4' required></label>"
+                "<label>Caption<textarea name='caption' rows='3' "
+                "maxlength='280' required placeholder='What the post "
+                "should say'></textarea></label>"
+                "<label class='v-upload-check'><input type='checkbox' "
+                "name='with_link' value='1' checked> Include the website "
+                "link under the caption</label>"
+                "<p><button class='btn btn-primary' type='submit'>"
+                "Upload video</button></p></form></div>")
+        else:
+            form = ("<div class='card'><h2>Upload a video</h2><p>Add a "
+                    "website first, then upload videos for it.</p>"
+                    "<p><a class='btn btn-primary' "
+                    "href='/account/dashboard'>Add a website</a></p></div>")
+        cards = ""
+        for v in store.list_uploaded_videos(account["id"]):
+            label, detail = _vu.draft_status_label(store, v)
+            draft = store.draft_for_uploaded_video(v["id"])
+            retry = ""
+            if draft and draft.get("status") in ("scheduled", "held"):
+                retry = (
+                    f"<form method='post' action='/videos/{esc(v['id'])}/post-now'>"
+                    f"{_totp_field(account)}"
+                    "<p><button class='btn' type='submit'>Post to X now"
+                    "</button></p></form>")
+            cards += (
+                f"<div class='card v-upload' id='uploaded-{esc(v['id'])}'>"
+                f"<video controls preload='metadata' playsinline "
+                f"src='/videos/{esc(v['id'])}/file'></video>"
+                f"<div><h3>{esc(v['original_name'] or 'video.mp4')} "
+                f"<span class='badge'>{esc(label)}</span></h3>"
+                f"<p class='muted'>{esc(hosts.get(v['site_id'], ''))} — "
+                f"{esc(_vu.human_size(v['size_bytes']))} — "
+                f"{esc(str(v['created_at'])[:10])}</p>"
+                + (f"<p>{esc(draft['text'])}</p>" if draft else "")
+                + (f"<p class='muted'>{esc(detail)}</p>" if detail else "")
+                + retry
+                + f"<p><a href='/videos/{esc(v['id'])}/file?download=1'>"
+                  "Download MP4</a></p></div></div>")
+        listing = ("<h2>Your uploaded videos</h2>" + cards if cards else
+                   "<div class='card'><p class='muted'>No videos uploaded "
+                   "yet.</p></div>")
+        inner = (err + note + form + listing +
+                 "<style>.v-upload-form{display:grid;gap:12px}"
+                 ".v-upload-form label{margin:0}"
+                 ".v-upload-form select,.v-upload-form input[type=file],"
+                 ".v-upload-form textarea{width:100%;margin-top:4px}"
+                 ".v-upload{display:grid;grid-template-columns:"
+                 "minmax(160px,240px) 1fr;gap:18px;align-items:start}"
+                 ".v-upload video{width:100%;border-radius:12px;"
+                 "background:#000;max-height:420px}"
+                 ".v-upload h3{margin:0 0 6px}"
+                 "@media(max-width:560px){.v-upload{grid-template-columns:1fr}}"
+                 "</style>")
+        return HTMLResponse(
+            _signed_page("Videos", inner, account, current="videos"),
+            status_code=status_code)
+
+    @app.get("/videos", response_class=HTMLResponse)
+    def videos_page(request: Request, uploaded: str = ""):
+        account, redirect = _need_account(request)
+        if redirect is not None:
+            return redirect
+        notice = ("Uploaded. It is waiting in Approvals — approve it "
+                  "there to post it to X." if uploaded else "")
+        return _videos_page(account, notice=notice)
+
+    @app.post("/videos")
+    def videos_upload(request: Request, site_id: str = Form(""),
+                      caption: str = Form(""), with_link: str = Form(""),
+                      video: UploadFile | None = File(None)):
+        from ventoryn import video_uploads as _vu
+
+        account, redirect = _need_account(request)
+        if redirect is not None:
+            return redirect
+        site = store.get_site(site_id)
+        if site is None or site["account_id"] != account["id"]:
+            return _videos_page(account, error="Pick one of your websites.",
+                                status_code=400)
+        if video is None or not (video.filename or ""):
+            return _videos_page(account, error="Choose an MP4 file to upload.",
+                                status_code=400)
+        try:
+            _vu.save_upload(
+                store, account, site, filename=video.filename,
+                content_type=video.content_type or "", stream=video.file,
+                caption=caption, with_link=bool(with_link),
+                directory=_vu.upload_dir(config, REPORTS_DIR))
+        except SaasError as exc:
+            return _videos_page(account, error=str(exc), status_code=400)
+        return RedirectResponse("/videos?uploaded=1", status_code=303)
+
+    @app.get("/videos/{video_id}/file")
+    def uploaded_video_file(request: Request, video_id: str,
+                            download: str = ""):
+        """Play or download an uploaded video. Owner only; the file is
+        never served without a signed-in session."""
+        from fastapi.responses import FileResponse
+        from ventoryn import video_uploads as _vu
+
+        account, redirect = _need_account(request)
+        if redirect is not None:
+            return redirect
+        video = store.get_uploaded_video(video_id)
+        if video is None or video["account_id"] != account["id"]:
+            raise HTTPException(404, "video not found")
+        path = _vu.video_file_path(
+            video, _vu.upload_dir(config, REPORTS_DIR))
+        if path is None:
+            raise HTTPException(404, "video not found")
+        return FileResponse(
+            path, media_type="video/mp4",
+            filename=video["original_name"] or path.name
+            if download else None,
+            content_disposition_type="attachment" if download else "inline")
+
+    @app.post("/videos/{video_id}/post-now")
+    def uploaded_video_post_now(request: Request, video_id: str,
+                                totp_code: str = Form("")):
+        """Retry an already-approved video draft now (e.g. after the
+        X balance was topped up). A draft still waiting in Approvals
+        cannot be posted from here — approval comes first."""
+        account, redirect = _need_account(request)
+        if redirect is not None:
+            return redirect
+        video = store.get_uploaded_video(video_id)
+        if video is None or video["account_id"] != account["id"]:
+            raise HTTPException(404, "video not found")
+        draft = store.draft_for_uploaded_video(video_id)
+        if draft is None or draft.get("status") not in ("scheduled", "held"):
+            return _videos_page(
+                account,
+                error="This video is not approved yet — approve it in "
+                      "Approvals first, then it can post.",
+                status_code=400)
+        ok, err = _fresh_totp_ok(account, totp_code)
+        if not ok:
+            return _videos_page(account, error=err, status_code=400)
+        posted, message = post_to_x(store, config, account,
+                                    video["site_id"], draft["id"])
+        if not posted:
+            store.requeue_draft(
+                draft["id"],
+                (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+                message)
+            return _videos_page(account, error=message, status_code=400)
+        return _videos_page(account, notice=message)
 
     @app.get("/websites/sites/{site_id}/articles/{job_id}", response_class=HTMLResponse)
     def article_view(request: Request, site_id: str, job_id: str):
