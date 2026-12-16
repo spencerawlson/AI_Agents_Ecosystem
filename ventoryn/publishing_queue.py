@@ -124,8 +124,10 @@ _UNBLOCK_STEPS: dict[str, str] = {
         "+ 2FA + an @axionory.com contact email), then App Review, and "
         "confirm the professional (Business) account."),
     "x": (
-        "Top up X API credits in console.x.com, then re-create held "
-        "drafts (held drafts cannot be re-posted)."),
+        "Top up X API credits in console.x.com and set "
+        "VENTORYN_X_CREDITS_AVAILABLE=1. Approved video drafts stay "
+        "queued and post after that; held text drafts must be "
+        "re-created."),
     "tiktok": (
         "Await TikTok's app-review outcome, then pass the separate "
         "Content Posting audit — until then posts can only be private "

@@ -27,6 +27,11 @@ _PATHS: dict[str, str] = {
         '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/>'
         '<path d="M18.5 15l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z"/>'
     ),
+    # play button in a frame
+    "videos": (
+        '<rect x="3" y="5" width="18" height="14" rx="3"/>'
+        '<path d="M10 9.5v5l4.5-2.5z"/>'
+    ),
     # check-square
     "approvals": (
         '<rect x="3" y="3" width="18" height="18" rx="3"/>'

@@ -143,7 +143,7 @@ def test_disconnect_revokes_at_the_provider():
 def test_minimal_scopes_asserted():
     assert CONNECTION_SCOPES["reddit"] == "submit read identity"
     assert CONNECTION_SCOPES["x"] == (
-        "tweet.read tweet.write users.read offline.access")
+        "tweet.read tweet.write users.read media.write offline.access")
     assert CONNECTION_SCOPES["plausible"] == "stats:read"
     assert CONNECTION_SCOPES["stripe_sales"] == "read payments"
     # No DM scope, no charge/refund scope anywhere.
