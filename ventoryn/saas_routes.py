@@ -387,6 +387,7 @@ def _chosen_plan_html(config: SaasConfig, name: str) -> str:
     plan, its monthly price, what it includes, and one button that
     opens Stripe Checkout for exactly that price."""
     from ventoryn.plans import STARTER_WALLET_CREDIT_CENTS
+    from ventoryn.pricing import USAGE_PRICE_TEXT
 
     info = PLANS[name]
     price = info["price_usd"]
@@ -407,7 +408,7 @@ def _chosen_plan_html(config: SaasConfig, name: str) -> str:
             " / month</p>"
             f"<ul>{_tier_features_html(info)}</ul>"
             "<p class='muted'>The plan is access; agent work is billed from "
-            "your prepaid wallet at its real cost. Your first plan adds a "
+            f"your prepaid wallet at {USAGE_PRICE_TEXT}. Your first plan adds a "
             f"${STARTER_WALLET_CREDIT_CENTS // 100} wallet credit.</p>"
             f"{action}"
             "<p><a href='/account/subscribe'>See all plans</a></p></div>")
