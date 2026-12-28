@@ -1415,6 +1415,7 @@ section.alt { background: var(--bg-tint); }
         # hardcoded, so the price page cannot drift from billing.
         from ventoryn import entitlements
         from ventoryn.plans import PLANS, STARTER_WALLET_CREDIT_CENTS
+        from ventoryn.pricing import USAGE_PRICE_TEXT
 
         _tick = ('<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">'
                  '<path d="M3 8.5l3.5 3.5L13 4.5" fill="none" stroke="#6d28d9" '
@@ -1676,7 +1677,7 @@ channels and reports.</p>
 {tier_cards}
 <p class="muted price-foot">Every plan: your approval on everything, verified
 customer attribution, revenue privacy. Agent work is billed from a prepaid
-wallet at its real cost; your first plan adds a ${STARTER_WALLET_CREDIT_CENTS // 100}
+wallet at {USAGE_PRICE_TEXT}; your first plan adds a ${STARTER_WALLET_CREDIT_CENTS // 100}
 wallet credit. No free trial. No guarantees on customer numbers. Cancel
 anytime from your account.</p>
 </div>

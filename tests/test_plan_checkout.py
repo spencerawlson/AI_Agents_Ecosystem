@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 import ventoryn.saas_routes as saas_routes
 from test_saas_shell import _fake_google_urlopen, _login, config, store  # noqa: F401
 from ventoryn.app import create_app
+from ventoryn.pricing import USAGE_PRICE_TEXT
 
 
 def _client(store, config, **overrides):
@@ -89,3 +90,14 @@ def test_operator_choice_explains_the_owner_never_pays(store, config):
     assert "You chose <strong>Starter — $20/month</strong>" in r.text
     assert "different Google account" in r.text
     assert "Continue to payment" not in r.text
+
+
+def test_usage_price_is_disclosed_where_plans_are_sold(store, config):
+    assert USAGE_PRICE_TEXT == (
+        "our AI provider cost plus 50%, rounded to whole cents")
+    c = _client(store, config)
+    landing = c.get("/").text
+    _login(c, store)
+    for page in (landing, c.get("/account/subscribe?plan=growth").text):
+        assert USAGE_PRICE_TEXT in page
+        assert "real cost" not in page

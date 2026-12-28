@@ -25,6 +25,11 @@ PRICING_VERSION = "v1"
 #: never lose a cent to rounding down a customer's charge.
 MARKUP_MULTIPLIER = 1.5
 
+#: What the public pages tell customers; derived so it cannot drift.
+USAGE_PRICE_TEXT = (
+    f"our AI provider cost plus {round((MARKUP_MULTIPLIER - 1) * 100)}%, "
+    "rounded to whole cents")
+
 #: Conservative per-job-type estimate (cents) used to size the wallet
 #: hold placed before a job runs — its real cost is only known after
 #: usage_metering records the job's actual LLM calls. Placeholder
