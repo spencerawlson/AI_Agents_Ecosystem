@@ -53,6 +53,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -119,6 +120,9 @@ CREDIT_COSTS: dict[str, int] = {
     "audience_profile": 5,     # business profile with evidence (up to 8 pages)
     "audience_discovery": 10,  # demand search across the permitted sources
 }
+
+logger = logging.getLogger(__name__)
+
 
 def job_cost_label(job: dict, is_operator: bool) -> str:
     """What a job cost, honestly. The owner is never charged (jobs record
@@ -650,6 +654,13 @@ CREATE TABLE IF NOT EXISTS saas_stripe_events (
     event_id TEXT PRIMARY KEY,
     processed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS saas_stripe_refunds (
+    refund_id TEXT PRIMARY KEY,
+    payment_intent_id TEXT NOT NULL DEFAULT '',
+    amount_cents INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS saas_admin_sessions (
     token_hash TEXT PRIMARY KEY,
     created_at TEXT NOT NULL,
@@ -892,6 +903,7 @@ CREATE TABLE IF NOT EXISTS saas_wallet_topups (
     account_id TEXT NOT NULL,
     payment_intent_id TEXT NOT NULL DEFAULT '',
     amount_cents INTEGER NOT NULL,
+    refunded_cents INTEGER NOT NULL DEFAULT 0,
     refunded_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
@@ -983,6 +995,8 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("saas_conversions", "livemode", "INTEGER NOT NULL DEFAULT 1"),
     ("saas_conversions", "payment_intent_id", "TEXT NOT NULL DEFAULT ''"),
     ("saas_conversions", "refunded_at", "TEXT NOT NULL DEFAULT ''"),
+    ("saas_conversions", "refunded_cents", "INTEGER NOT NULL DEFAULT 0"),
+    ("saas_wallet_topups", "refunded_cents", "INTEGER NOT NULL DEFAULT 0"),
     ("saas_conversions", "disputed_at", "TEXT NOT NULL DEFAULT ''"),
     # Axionory tiers (Starter/Growth/Pro): '' means the legacy
     # $20/month flat-credit plan, untouched and unaffected by any of
@@ -2506,11 +2520,58 @@ class SaasStore:
                 (payment_intent_id,)).fetchone()
         return _row_dict(row) if row else None
 
-    def reverse_wallet_topup(self, topup_id: str) -> bool:
-        """A refund or lost dispute on a top-up: debit the wallet back
-        by the original amount and mark it reversed, atomically.
-        Idempotent — a replayed or duplicate reversal on an
-        already-reversed topup is a no-op, never a double debit."""
+    def record_stripe_refund(self, refund_id: str, payment_intent_id: str,
+                             amount_cents: int, status: str) -> int:
+        """Record one Stripe Refund object, keyed by refund id, and
+        return the cumulative SUCCEEDED refunded cents for its
+        payment intent. charge.refunded and refund.created/updated
+        both fire for the same refund — keying by refund id makes
+        that double delivery count once. A succeeded status is
+        sticky: an out-of-order pending/failed notice for a refund
+        already seen succeeded never un-counts it."""
+        if not refund_id:
+            return self.cumulative_refunded_cents(payment_intent_id)
+        now = _iso(_now())
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT status FROM saas_stripe_refunds WHERE refund_id = ?",
+                (refund_id,)).fetchone()
+            if row is not None and row["status"] == "succeeded":
+                status = "succeeded"
+            self._conn.execute(
+                "INSERT INTO saas_stripe_refunds (refund_id,"
+                " payment_intent_id, amount_cents, status, updated_at)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(refund_id) DO UPDATE SET"
+                " payment_intent_id = excluded.payment_intent_id,"
+                " amount_cents = excluded.amount_cents,"
+                " status = excluded.status,"
+                " updated_at = excluded.updated_at",
+                (refund_id, payment_intent_id, int(amount_cents or 0),
+                 status or "", now))
+        return self.cumulative_refunded_cents(payment_intent_id)
+
+    def cumulative_refunded_cents(self, payment_intent_id: str) -> int:
+        if not payment_intent_id:
+            return 0
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(amount_cents), 0)"
+                " FROM saas_stripe_refunds"
+                " WHERE payment_intent_id = ? AND status = 'succeeded'",
+                (payment_intent_id,)).fetchone()
+        return int(row[0])
+
+    def apply_wallet_topup_refund(self, topup_id: str,
+                                  cumulative_cents: int | None) -> bool:
+        """Debit the wallet for the refunded portion of a top-up.
+        ``cumulative_cents`` is the total refunded so far for the
+        charge (None = the whole top-up, e.g. a lost dispute or a
+        legacy charge.refunded with no amounts). Only the delta
+        beyond what was already debited moves, so partial refunds
+        debit partially — never the full top-up — and a second
+        delivery of the same refund debits nothing. refunded_at is
+        stamped only once the cumulative refund covers the top-up."""
         now = _iso(_now())
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -2518,27 +2579,41 @@ class SaasStore:
                 row = self._conn.execute(
                     "SELECT * FROM saas_wallet_topups WHERE id = ?",
                     (topup_id,)).fetchone()
-                if row is None or row["refunded_at"]:
+                if row is None:
                     self._conn.commit()
                     return False
-                cents = int(row["amount_cents"])
+                amount = int(row["amount_cents"])
+                already = int(row["refunded_cents"] or 0)
+                target = amount if cumulative_cents is None else min(
+                    max(int(cumulative_cents), 0), amount)
+                delta = target - already
+                if delta <= 0:
+                    self._conn.commit()
+                    return False
                 self._conn.execute(
-                    "UPDATE saas_wallet_topups SET refunded_at = ?"
-                    " WHERE id = ?", (now, topup_id))
+                    "UPDATE saas_wallet_topups SET refunded_cents = ?,"
+                    " refunded_at = ? WHERE id = ?",
+                    (target, now if target >= amount else row["refunded_at"],
+                     topup_id))
                 self._conn.execute(
                     "UPDATE saas_accounts SET wallet_balance_cents ="
                     " wallet_balance_cents - ? WHERE id = ?",
-                    (cents, row["account_id"]))
+                    (delta, row["account_id"]))
                 self._conn.execute(
                     "INSERT INTO saas_wallet_ledger (id, account_id,"
                     " delta_cents, reason, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (_new_id(), row["account_id"], -cents,
+                    (_new_id(), row["account_id"], -delta,
                      "Wallet top-up refunded/disputed", now))
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
                 raise
         return True
+
+    def reverse_wallet_topup(self, topup_id: str) -> bool:
+        """A lost dispute (or full refund) on a top-up: debit back
+        whatever portion has not already been reversed. Idempotent."""
+        return self.apply_wallet_topup_refund(topup_id, None)
 
     # -- workspaces (Axionory tiers) ------------------------------------------
 
@@ -2890,20 +2965,41 @@ class SaasStore:
                 "signature_tag": signature_tag, "action_id": action_id}
 
     def record_refund(self, site_id: str, payment_intent_id: str,
-                      refunded_at: str) -> bool:
-        """Exclude the sale for this payment intent from the paying
-        customer count and revenue totals — the row stays (never
-        deleted) so the owner can still see what happened. Idempotent:
-        a redelivered refund notice for the same intent is a no-op."""
+                      refunded_at: str,
+                      cumulative_cents: int | None = None) -> bool:
+        """Track refunded cents against the sale for this payment
+        intent. The sale is excluded from the paying-customer count
+        and revenue totals (refunded_at stamped, row kept) only once
+        the cumulative refund covers the full sale amount — a
+        partial refund must not erase a mostly-paid sale.
+        ``cumulative_cents=None`` means full (legacy charge.refunded
+        with no amounts). Idempotent: refunded_cents only ever rises
+        to the highest cumulative seen, so charge.refunded +
+        refund.* double delivery counts once."""
         if not payment_intent_id:
             return False
         with self._lock, self._conn:
-            cur = self._conn.execute(
-                "UPDATE saas_conversions SET refunded_at = ?"
-                " WHERE site_id = ? AND payment_intent_id = ?"
-                " AND refunded_at = ''",
-                (refunded_at, site_id, payment_intent_id))
-        return cur.rowcount > 0
+            rows = self._conn.execute(
+                "SELECT id, amount_cents, refunded_cents, refunded_at"
+                " FROM saas_conversions"
+                " WHERE site_id = ? AND payment_intent_id = ?",
+                (site_id, payment_intent_id)).fetchall()
+            changed = False
+            for row in rows:
+                amount = int(row["amount_cents"])
+                target = amount if cumulative_cents is None else min(
+                    max(int(cumulative_cents), 0), amount)
+                already = int(row["refunded_cents"] or 0)
+                new_cents = max(already, target)
+                stamp = row["refunded_at"] or (
+                    refunded_at if new_cents >= amount else "")
+                if new_cents != already or stamp != row["refunded_at"]:
+                    self._conn.execute(
+                        "UPDATE saas_conversions SET refunded_cents = ?,"
+                        " refunded_at = ? WHERE id = ?",
+                        (new_cents, stamp, row["id"]))
+                    changed = True
+        return changed
 
     def record_dispute(self, site_id: str, payment_intent_id: str,
                        disputed_at: str) -> bool:
@@ -4988,6 +5084,62 @@ def _meta_track(store, config, account, name, event_id, amount_cents, currency):
         pass
 
 
+
+_REFUND_EVENT_TYPES = ("refund.created", "refund.updated", "refund.failed")
+
+
+def _refund_cumulative_cents(store: SaasStore, etype: str,
+                             obj: dict) -> int | None:
+    """Cumulative succeeded refunded cents for a refund-bearing
+    event, recording refund objects by id so charge.refunded and
+    refund.* double delivery for the same refund counts once.
+    Returns None when the event carries no usable amounts (legacy
+    charge.refunded) — callers treat that as a full reversal, the
+    pre-existing semantics. A refund object alone carries only its
+    own amount, never the charge total, so cumulative comes from
+    the recorded refund ledger; charge.refunded additionally
+    carries amount_refunded (cumulative) and refunds.data, and the
+    higher of the two wins (refunds.data can be truncated)."""
+    payment_intent_id = obj.get("payment_intent") or ""
+    if etype in _REFUND_EVENT_TYPES:
+        return store.record_stripe_refund(
+            obj.get("id") or "", payment_intent_id,
+            obj.get("amount") if isinstance(obj.get("amount"), int) else 0,
+            obj.get("status") or "")
+    # charge.refunded: obj is the Charge.
+    recorded = None
+    refunds = ((obj.get("refunds") or {}).get("data") or [])
+    for refund in refunds:
+        if not isinstance(refund, dict):
+            continue
+        recorded = store.record_stripe_refund(
+            refund.get("id") or "",
+            refund.get("payment_intent") or payment_intent_id,
+            refund.get("amount")
+            if isinstance(refund.get("amount"), int) else 0,
+            refund.get("status") or "")
+    amount_refunded = obj.get("amount_refunded")
+    if isinstance(amount_refunded, int):
+        return max(amount_refunded, recorded or 0)
+    return recorded
+
+
+def _refund_notice_is_inert(etype: str, obj: dict) -> bool:
+    """True for refund notices that must not reverse anything yet:
+    pending (money not back), failed/canceled (money never went
+    back). refund.failed is logged — no amounts, per the revenue
+    privacy rule — so a failed refund is visible in server logs
+    instead of silently dropped."""
+    if etype not in _REFUND_EVENT_TYPES:
+        return False
+    status = obj.get("status") or ""
+    if etype == "refund.failed" or status in ("failed", "canceled"):
+        logger.warning("Stripe refund failed: refund=%s status=%s",
+                       obj.get("id") or "", status or "failed")
+        return True
+    return status != "succeeded"
+
+
 def handle_platform_webhook(store: SaasStore, config: SaasConfig,
                             event: dict) -> str:
     """Apply one Axionory-subscription webhook event. Returns "ok",
@@ -5091,29 +5243,39 @@ def handle_platform_webhook(store: SaasStore, config: SaasConfig,
         return "ok"
 
     if etype in ("charge.refunded", "charge.dispute.created",
-                 "charge.dispute.closed"):
+                 "charge.dispute.closed") + _REFUND_EVENT_TYPES:
         # Platform-level reversal — only acts when the charge matches
         # a recorded wallet top-up; a refund on the legacy plan's
-        # subscription invoice has nothing to reverse here.
+        # subscription invoice has nothing to reverse here. Refunds
+        # debit only the cumulative refunded portion (partial stays
+        # partial); a dispute reverses whatever remains.
         if etype == "charge.dispute.closed" and obj.get("status") != "lost":
+            return "ok"
+        if _refund_notice_is_inert(etype, obj):
+            if obj.get("payment_intent"):
+                _refund_cumulative_cents(store, etype, obj)
             return "ok"
         payment_intent_id = obj.get("payment_intent") or ""
         if not payment_intent_id:
             return "ignored"
+        cumulative = None
+        if etype == "charge.refunded" or etype in _REFUND_EVENT_TYPES:
+            cumulative = _refund_cumulative_cents(store, etype, obj)
         topup = store.get_wallet_topup_by_payment_intent(payment_intent_id)
         if topup is None:
             return "ignored"
-        store.reverse_wallet_topup(topup["id"])
+        store.apply_wallet_topup_refund(topup["id"], cumulative)
         return "ok"
 
     return "ignored"
 
 
 #: Event types that reverse money already recorded for a sale: a
-#: refund (full or partial) or a dispute removes the sale from the
+#: refund (once cumulative refunds cover it) or a dispute removes
+#: the sale from the
 #: paying-customer count and revenue totals without deleting the row.
 _REVERSAL_EVENT_TYPES = ("charge.refunded", "charge.dispute.created",
-                        "charge.dispute.closed")
+                        "charge.dispute.closed") + _REFUND_EVENT_TYPES
 
 
 def handle_customer_sale_webhook(store: SaasStore, site_id: str,
@@ -5150,8 +5312,13 @@ def handle_customer_sale_webhook(store: SaasStore, site_id: str,
         if not payment_intent_id:
             return "ignored"
         now_iso = _iso(_now())
-        if etype == "charge.refunded":
-            store.record_refund(site_id, payment_intent_id, now_iso)
+        if _refund_notice_is_inert(etype, obj):
+            _refund_cumulative_cents(store, etype, obj)
+            return "ok"
+        if etype == "charge.refunded" or etype in _REFUND_EVENT_TYPES:
+            store.record_refund(
+                site_id, payment_intent_id, now_iso,
+                _refund_cumulative_cents(store, etype, obj))
         elif etype == "charge.dispute.created":
             store.record_dispute(site_id, payment_intent_id, now_iso)
         else:  # charge.dispute.closed

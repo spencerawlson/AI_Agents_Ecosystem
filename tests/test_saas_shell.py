@@ -798,3 +798,80 @@ def test_manual_sale_is_the_owner_recorded_fallback(client, store):
     assert r.status_code == 303
     r = client.get(f"/websites/sites/{site['id']}")
     assert "$19.00" in r.text
+
+
+def test_customer_sale_refund_partial_keeps_count_full_excludes(client, store):
+    account = _account(store)
+    site = store.create_site(account["id"], "https://road2cissp.com")
+    store.update_connection(site["id"], "stripe_sales", "connected",
+                            "Connected", {"webhook_secret": "whsec_site"})
+    sale = {"id": "evt_sale_pr", "type": "checkout.session.completed",
+            "livemode": True,
+            "data": {"object": {
+                "amount_total": 1900, "currency": "usd",
+                "payment_intent": "pi_pr_1",
+                "metadata": {"ventoryn_site_id": site["id"]}}}}
+    payload, headers = _signed("whsec_site", sale)
+    client.post("/account/billing/webhook", content=payload, headers=headers)
+    assert store.paying_customer_count(site["id"]) == 1
+
+    # Partial refund: sale still counts, refunded cents tracked.
+    partial = {"id": "evt_pr_1", "type": "refund.created",
+               "data": {"object": {"id": "re_pr_1", "amount": 900,
+                                   "status": "succeeded",
+                                   "payment_intent": "pi_pr_1"}}}
+    payload, headers = _signed("whsec_site", partial)
+    r = client.post("/account/billing/webhook", content=payload,
+                    headers=headers)
+    assert r.json()["result"] == "ok"
+    assert store.paying_customer_count(site["id"]) == 1
+    rows = store.list_conversions(site["id"])
+    assert rows[0]["refunded_cents"] == 900 and not rows[0]["refunded_at"]
+
+    # charge.refunded double delivery for the same refund: no change.
+    charge = {"id": "evt_pr_2", "type": "charge.refunded",
+              "data": {"object": {"payment_intent": "pi_pr_1",
+                                  "amount": 1900, "amount_refunded": 900,
+                                  "refunds": {"data": [{
+                                      "id": "re_pr_1", "amount": 900,
+                                      "status": "succeeded",
+                                      "payment_intent": "pi_pr_1"}]}}}}
+    payload, headers = _signed("whsec_site", charge)
+    client.post("/account/billing/webhook", content=payload, headers=headers)
+    assert store.paying_customer_count(site["id"]) == 1
+    assert store.list_conversions(site["id"])[0]["refunded_cents"] == 900
+
+    # Refunding the rest excludes the sale.
+    rest = {"id": "evt_pr_3", "type": "refund.updated",
+            "data": {"object": {"id": "re_pr_2", "amount": 1000,
+                                "status": "succeeded",
+                                "payment_intent": "pi_pr_1"}}}
+    payload, headers = _signed("whsec_site", rest)
+    client.post("/account/billing/webhook", content=payload, headers=headers)
+    assert store.paying_customer_count(site["id"]) == 0
+    rows = store.list_conversions(site["id"])
+    assert rows[0]["refunded_cents"] == 1900 and rows[0]["refunded_at"]
+
+
+def test_customer_sale_refund_failed_keeps_count(client, store):
+    account = _account(store)
+    site = store.create_site(account["id"], "https://road2cissp.com")
+    store.update_connection(site["id"], "stripe_sales", "connected",
+                            "Connected", {"webhook_secret": "whsec_site"})
+    sale = {"id": "evt_sale_fr", "type": "checkout.session.completed",
+            "livemode": True,
+            "data": {"object": {
+                "amount_total": 1900, "currency": "usd",
+                "payment_intent": "pi_fr_1",
+                "metadata": {"ventoryn_site_id": site["id"]}}}}
+    payload, headers = _signed("whsec_site", sale)
+    client.post("/account/billing/webhook", content=payload, headers=headers)
+    failed = {"id": "evt_fr_1", "type": "refund.failed",
+              "data": {"object": {"id": "re_fr_1", "amount": 1900,
+                                  "status": "failed",
+                                  "payment_intent": "pi_fr_1"}}}
+    payload, headers = _signed("whsec_site", failed)
+    r = client.post("/account/billing/webhook", content=payload,
+                    headers=headers)
+    assert r.json()["result"] == "ok"
+    assert store.paying_customer_count(site["id"]) == 1

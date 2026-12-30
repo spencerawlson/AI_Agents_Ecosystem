@@ -450,3 +450,79 @@ def test_operator_grant_monthly_cap_skips_when_reached(store):
     assert store.credit_balance(small["id"]) == 50
     grant = store.list_operator_grants(small["id"])[0]
     assert grant["last_granted_month"] == "2026-10"
+
+
+def _topup(client, store, account, event_id, pi, amount):
+    event = {"id": event_id, "type": "checkout.session.completed",
+             "data": {"object": {"client_reference_id": account["id"],
+                                 "amount_total": amount,
+                                 "payment_intent": pi,
+                                 "metadata": {"kind": "wallet_topup"}}}}
+    payload, headers = _signed("whsec_platform", event)
+    client.post("/account/billing/webhook", content=payload, headers=headers)
+
+
+def _post(client, event):
+    payload, headers = _signed("whsec_platform", event)
+    return client.post("/account/billing/webhook", content=payload,
+                       headers=headers)
+
+
+def test_refund_created_partial_then_rest_debits_cumulatively(config):
+    client, store = _client(config)
+    account = _account(store)
+    _topup(client, store, account, "evt_t_r1", "pi_r1", 5000)
+    # Partial refund: only the refunded portion leaves the wallet.
+    r = _post(client, {"id": "evt_r1a", "type": "refund.created",
+                       "data": {"object": {"id": "re_1", "amount": 2000,
+                                           "status": "succeeded",
+                                           "payment_intent": "pi_r1"}}})
+    assert r.json()["result"] == "ok"
+    assert store.wallet_balance_cents(account["id"]) == 3000
+    # charge.refunded for the same refund: no double debit.
+    r = _post(client, {"id": "evt_r1b", "type": "charge.refunded",
+                       "data": {"object": {
+                           "payment_intent": "pi_r1", "amount": 5000,
+                           "amount_refunded": 2000,
+                           "refunds": {"data": [{"id": "re_1",
+                                                 "amount": 2000,
+                                                 "status": "succeeded",
+                                                 "payment_intent": "pi_r1"}]}}}})
+    assert r.json()["result"] == "ok"
+    assert store.wallet_balance_cents(account["id"]) == 3000
+    # Second partial completes the refund: remaining 3000 leaves.
+    _post(client, {"id": "evt_r1c", "type": "refund.created",
+                   "data": {"object": {"id": "re_2", "amount": 3000,
+                                       "status": "succeeded",
+                                       "payment_intent": "pi_r1"}}})
+    assert store.wallet_balance_cents(account["id"]) == 0
+    topup = store.get_wallet_topup_by_payment_intent("pi_r1")
+    assert topup["refunded_cents"] == 5000 and topup["refunded_at"]
+
+
+def test_refund_pending_then_updated_succeeded(config):
+    client, store = _client(config)
+    account = _account(store)
+    _topup(client, store, account, "evt_t_r2", "pi_r2", 4000)
+    _post(client, {"id": "evt_r2a", "type": "refund.created",
+                   "data": {"object": {"id": "re_3", "amount": 4000,
+                                       "status": "pending",
+                                       "payment_intent": "pi_r2"}}})
+    assert store.wallet_balance_cents(account["id"]) == 4000
+    _post(client, {"id": "evt_r2b", "type": "refund.updated",
+                   "data": {"object": {"id": "re_3", "amount": 4000,
+                                       "status": "succeeded",
+                                       "payment_intent": "pi_r2"}}})
+    assert store.wallet_balance_cents(account["id"]) == 0
+
+
+def test_refund_failed_does_not_reverse(config):
+    client, store = _client(config)
+    account = _account(store)
+    _topup(client, store, account, "evt_t_r3", "pi_r3", 4000)
+    r = _post(client, {"id": "evt_r3a", "type": "refund.failed",
+                       "data": {"object": {"id": "re_4", "amount": 4000,
+                                           "status": "failed",
+                                           "payment_intent": "pi_r3"}}})
+    assert r.json()["result"] == "ok"
+    assert store.wallet_balance_cents(account["id"]) == 4000
