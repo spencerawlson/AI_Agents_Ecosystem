@@ -72,6 +72,8 @@ Pages:
                                          approve the draft, then send it via Resend
                                          (the ONLY path that sends email)
   POST /websites/sites/{site_id}/newsletters/{newsletter_id}/reject
+  GET  /newsletters/unsubscribe         public confirm page (signed link)
+  POST /newsletters/unsubscribe         unsubscribe (form + one-click)
 
 Sign-in flow (the ShipItAyiti flow): the landing page carries the
 sign-in and the URL box; after Google sign-in EVERYONE goes straight
@@ -129,12 +131,15 @@ from ventoryn.commerce_oauth import (
     verify_shopify_connection,
 )
 from ventoryn.newsletters import (
+    CONSENT_ATTESTATION,
     approve_newsletter,
+    attest_recipient_consent,
     draft_newsletter,
     newsletter_section_html,
     send_newsletter,
     validate_from_email,
     validate_recipients,
+    verify_unsubscribe_token,
 )
 from ventoryn.social_oauth import (
     build_authorize_url,
@@ -1816,7 +1821,8 @@ def register_saas_routes(app, store: SaasStore, config: SaasConfig) -> None:
                           subject: str = Form(""),
                           body_text: str = Form(""),
                           from_email: str = Form(""),
-                          recipients: str = Form("")):
+                          recipients: str = Form(""),
+                          consent_attested: str = Form("")):
         account, redirect = _need_account(request)
         if redirect is not None:
             return redirect
@@ -1840,6 +1846,24 @@ def register_saas_routes(app, store: SaasStore, config: SaasConfig) -> None:
                       "<p>A newsletter needs a subject and text.</p>"
                       f"<p><a href='/websites/sites/{esc(site_id)}'>Back</a>.</p>",
                       account, current="websites"), status_code=400)
+        if consent_attested != "1":
+            return HTMLResponse(
+                _signed_page(site["url"],
+                      "<p>Confirm recipient consent first: "
+                      f"{esc(CONSENT_ATTESTATION)}</p>"
+                      f"<p><a href='/websites/sites/{esc(site_id)}'>Back</a>.</p>",
+                      account, current="websites"), status_code=400)
+        suppressed = attest_recipient_consent(
+            store, site_id, to_addrs, recorded_by=account["email"])
+        if suppressed:
+            return HTMLResponse(
+                _signed_page(site["url"],
+                      "<p>These recipients unsubscribed from this "
+                      "site and cannot be emailed again: "
+                      f"{esc(', '.join(suppressed))}. Remove them "
+                      "and save again.</p>"
+                      f"<p><a href='/websites/sites/{esc(site_id)}'>Back</a>.</p>",
+                      account, current="websites"), status_code=400)
         store.create_newsletter(site_id, account["id"],
                                 subject=subject.strip()[:200],
                                 body_text=body_text.strip()[:2000],
@@ -1849,7 +1873,8 @@ def register_saas_routes(app, store: SaasStore, config: SaasConfig) -> None:
     @app.post("/websites/sites/{site_id}/newsletters/generate")
     def newsletter_generate(request: Request, site_id: str,
                             from_email: str = Form(""),
-                            recipients: str = Form("")):
+                            recipients: str = Form(""),
+                            consent_attested: str = Form("")):
         account, redirect = _need_account(request)
         if redirect is not None:
             return redirect
@@ -1866,6 +1891,24 @@ def register_saas_routes(app, store: SaasStore, config: SaasConfig) -> None:
                 _signed_page(site["url"],
                       f"<p>{esc(exc)}</p><p><a href='/websites/sites/"
                       f"{esc(site_id)}'>Back</a>.</p>",
+                      account, current="websites"), status_code=400)
+        if consent_attested != "1":
+            return HTMLResponse(
+                _signed_page(site["url"],
+                      "<p>Confirm recipient consent first: "
+                      f"{esc(CONSENT_ATTESTATION)}</p>"
+                      f"<p><a href='/websites/sites/{esc(site_id)}'>Back</a>.</p>",
+                      account, current="websites"), status_code=400)
+        suppressed = attest_recipient_consent(
+            store, site_id, to_addrs, recorded_by=account["email"])
+        if suppressed:
+            return HTMLResponse(
+                _signed_page(site["url"],
+                      "<p>These recipients unsubscribed from this "
+                      "site and cannot be emailed again: "
+                      f"{esc(', '.join(suppressed))}. Remove them "
+                      "and try again.</p>"
+                      f"<p><a href='/websites/sites/{esc(site_id)}'>Back</a>.</p>",
                       account, current="websites"), status_code=400)
         try:
             generated = draft_newsletter(site)
@@ -1951,6 +1994,50 @@ def register_saas_routes(app, store: SaasStore, config: SaasConfig) -> None:
         store.decide_newsletter(newsletter_id, "rejected",
                                 decided_by=account["email"])
         return RedirectResponse(f"/websites/sites/{site_id}", status_code=303)
+
+    # -- Public newsletter unsubscribe (signed link, no sign-in) -------
+    # GET only confirms (mail scanners prefetch links — a GET must
+    # never unsubscribe anyone); POST performs it, including the
+    # RFC 8058 one-click POST mail clients send.
+    def _unsubscribe_page(inner: str, status_code: int = 200):
+        return HTMLResponse(
+            "<!doctype html><html lang='en'><head><meta charset="
+            "'utf-8'><meta name='viewport' content='width=device-"
+            "width, initial-scale=1'><title>Unsubscribe</title>"
+            "</head><body style='font-family:sans-serif;max-width:"
+            "32rem;margin:2rem auto;padding:0 1rem'>"
+            f"<h1>Unsubscribe</h1>{inner}</body></html>",
+            status_code=status_code)
+
+    @app.get("/newsletters/unsubscribe")
+    def newsletter_unsubscribe_confirm(site_id: str = "",
+                                       email: str = "",
+                                       token: str = ""):
+        if not verify_unsubscribe_token(config, site_id, email, token):
+            return _unsubscribe_page(
+                "<p>This unsubscribe link is not valid. Reply to the "
+                "sender to be removed.</p>", status_code=400)
+        action = ("/newsletters/unsubscribe?site_id="
+                  f"{esc(site_id)}&amp;email={esc(email)}"
+                  f"&amp;token={esc(token)}")
+        return _unsubscribe_page(
+            f"<p>Stop receiving this site's newsletter at "
+            f"<strong>{esc(email)}</strong>?</p>"
+            f"<form method='post' action='{action}'>"
+            "<button type='submit' style='min-height:44px'>"
+            "Unsubscribe</button></form>")
+
+    @app.post("/newsletters/unsubscribe")
+    def newsletter_unsubscribe(site_id: str = "", email: str = "",
+                               token: str = ""):
+        if not verify_unsubscribe_token(config, site_id, email, token):
+            return _unsubscribe_page(
+                "<p>This unsubscribe link is not valid. Reply to the "
+                "sender to be removed.</p>", status_code=400)
+        store.unsubscribe_newsletter_recipient(site_id, email)
+        return _unsubscribe_page(
+            f"<p><strong>{esc(email)}</strong> is unsubscribed and "
+            "will not receive this site's newsletter again.</p>")
 
     @app.get("/account/logout")
     def logout(request: Request):

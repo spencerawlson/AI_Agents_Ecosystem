@@ -123,7 +123,8 @@ def _check(response) -> dict:
 
 def send_email(api_key: str, *, from_email: str, to: list[str],
                subject: str, html: str | None = None,
-               text: str | None = None, client=None) -> dict:
+               text: str | None = None, client=None,
+               headers: dict | None = None) -> dict:
     """Send one email via Resend. Returns the provider body
     (``{"id": ...}`` on success).
 
@@ -159,6 +160,15 @@ def send_email(api_key: str, *, from_email: str, to: list[str],
         body["text"] = text
     if not html and not text:
         raise SaasError("This email has no content.")
+    if headers:
+        clean = {}
+        for name, value in headers.items():
+            name, value = str(name).strip(), str(value).strip()
+            if not name or any(c in name + value for c in "\r\n"):
+                raise SaasError("Invalid email header.")
+            clean[name] = value
+        if clean:
+            body["headers"] = clean
     result = _check(http.post(
         RESEND_API_URL,
         json=body,
