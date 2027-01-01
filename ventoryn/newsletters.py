@@ -24,14 +24,30 @@ length, section links only to the site's own pages.
 Recipients are only ever the addresses the tenant supplied — never
 harvested, never guessed. When Resend is not configured (no operator
 key yet) the send step refuses honestly and the UI says so plainly.
+
+CASL (Canada's anti-spam law) gate: sending is HARD GATED until the
+operator configures the sender's postal mailing address
+(VENTORYN_NEWSLETTER_POSTAL_ADDRESS) and the unsubscribe-link secret
+(VENTORYN_TOKEN_KEY). Drafting still works. When sending does run:
+the tenant must attest consent for every recipient at compose time
+(recorded in the append-only consent log — CASL puts the burden of
+proving consent on the sender), unsubscribed addresses are suppressed
+forever for that site (an attestation never resurrects one), every
+message goes to ONE recipient with a CASL identification footer
+(sender name, postal address, why they are receiving it) and a signed
+unsubscribe link, and the List-Unsubscribe / List-Unsubscribe-Post
+one-click headers are set. A recipient with no consent record on file
+is never sent to.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import html
 import json
 import re
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from ventoryn.resend_email import MAX_RECIPIENTS, send_email
 from ventoryn.saas import SaasError
@@ -207,6 +223,114 @@ def newsletter_body_html(newsletter: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# CASL: gate, consent attestation, unsubscribe links, footer.
+# ---------------------------------------------------------------------------
+
+#: Exact attestation wording shown at compose time; stored in the
+#: consent log so the record shows what the tenant affirmed.
+CONSENT_ATTESTATION = (
+    "I have CASL-compliant consent (express or implied) from every "
+    "recipient above to receive this newsletter, and I can prove it "
+    "if asked.")
+
+CASL_GATE_MESSAGE = (
+    "Newsletter sending is paused for CASL compliance — the operator "
+    "must set VENTORYN_NEWSLETTER_POSTAL_ADDRESS (the sender's postal "
+    "mailing address, printed in every footer) and VENTORYN_TOKEN_KEY "
+    "(signs unsubscribe links), then restart. Drafts still save; "
+    "nothing was sent.")
+
+
+def casl_gate_message(config) -> str | None:
+    """None when sending may proceed; otherwise the plain admin
+    message explaining the hard gate. Fail closed on every leg:
+    postal address, sender name, unsubscribe secret, and a public
+    base URL recipients can actually reach to unsubscribe."""
+    if not getattr(config, "newsletter_casl_configured", False):
+        return CASL_GATE_MESSAGE
+    base = (getattr(config, "base_url", "") or "").rstrip("/")
+    parsed = urlparse(base)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" and host not in (
+            "localhost", "127.0.0.1", "testserver"):
+        return ("Newsletter sending is paused for CASL compliance — "
+                "SAAS_BASE_URL must be the public https URL so "
+                "unsubscribe links work. Nothing was sent.")
+    return None
+
+
+def unsubscribe_token(config, site_id: str, email: str) -> str:
+    """Signed token for one recipient's unsubscribe link. Derived,
+    never stored — rotating VENTORYN_TOKEN_KEY invalidates old
+    links (recipients can still reply to the sender)."""
+    secret = (getattr(config, "newsletter_unsubscribe_secret", "")
+              or "").encode("utf-8")
+    msg = f"newsletter-unsubscribe:{site_id}:{email.strip().lower()}"
+    return hmac.new(secret, msg.encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
+def verify_unsubscribe_token(config, site_id: str, email: str,
+                             token: str) -> bool:
+    if not getattr(config, "newsletter_unsubscribe_secret", ""):
+        return False
+    return hmac.compare_digest(
+        unsubscribe_token(config, site_id, email), str(token or ""))
+
+
+def unsubscribe_url(config, site_id: str, email: str) -> str:
+    base = (config.base_url or "").rstrip("/")
+    query = urlencode({
+        "site_id": site_id,
+        "email": email.strip().lower(),
+        "token": unsubscribe_token(config, site_id, email),
+    })
+    return f"{base}/newsletters/unsubscribe?{query}"
+
+
+def attest_recipient_consent(store, site_id: str,
+                             recipients: list[str],
+                             recorded_by: str) -> list[str]:
+    """Record the tenant's consent attestation for every recipient.
+    Returns the addresses that are suppressed (previously
+    unsubscribed) — those are NOT re-consented, ever, by attestation."""
+    suppressed = []
+    for addr in recipients:
+        ok = store.record_newsletter_consent(
+            site_id, addr, source="tenant_attestation",
+            recorded_by=recorded_by, detail=CONSENT_ATTESTATION)
+        if not ok:
+            suppressed.append(addr)
+    return suppressed
+
+
+def _footer_text(config, site_url: str, unsub_url: str) -> str:
+    return (
+        "\n\n---\n"
+        f"You are receiving this newsletter from "
+        f"{config.newsletter_sender_name}"
+        + (f" for {site_url}" if site_url else "")
+        + " because consent to receive it is on record.\n"
+        f"{config.newsletter_sender_name}, "
+        f"{config.newsletter_postal_address}\n"
+        f"Unsubscribe: {unsub_url}")
+
+
+def _footer_html(config, site_url: str, unsub_url: str) -> str:
+    esc = html.escape
+    return (
+        "<hr><p style='font-size:12px;color:#555'>"
+        f"You are receiving this newsletter from "
+        f"{esc(config.newsletter_sender_name)}"
+        + (f" for {esc(site_url)}" if site_url else "")
+        + " because consent to receive it is on record.<br>"
+        f"{esc(config.newsletter_sender_name)}, "
+        f"{esc(config.newsletter_postal_address)}<br>"
+        f"<a href=\"{esc(unsub_url, quote=True)}\">Unsubscribe</a>"
+        "</p>")
+
+
+# ---------------------------------------------------------------------------
 # Approval + send — the draft-only guarantee lives here.
 # ---------------------------------------------------------------------------
 
@@ -227,8 +351,12 @@ def send_newsletter(store, config, account: dict, site_id: str,
     Enforces, in order: posting not paused for the account; the
     newsletter belongs to this site; status is ``approved`` (a mere
     draft, rejected, already-sent, or failed newsletter is refused
-    WITHOUT touching the transport); Resend configured. A provider
-    failure is recorded as a failed send attempt with the reason.
+    WITHOUT touching the transport); Resend configured; the CASL
+    hard gate (postal address + unsubscribe signing); then, per
+    recipient, a consent record on file and no unsubscribe
+    suppression. Each eligible recipient gets their OWN message with
+    the CASL footer, a signed unsubscribe link, and one-click
+    List-Unsubscribe headers. A retry skips recipients already sent.
     Returns (sent, message)."""
     if account.get("posting_paused"):
         return False, "Posting is paused for this account."
@@ -244,35 +372,82 @@ def send_newsletter(store, config, account: dict, site_id: str,
     if not config.resend_configured:
         return False, ("Email sending is not set up yet — the Resend "
                        "API key is not configured. Nothing was sent.")
+    gate = casl_gate_message(config)
+    if gate:
+        return False, gate
     recipients = newsletter.get("recipients") or []
     if isinstance(recipients, str):
         try:
             recipients = json.loads(recipients)
         except ValueError:
             recipients = []
-    try:
-        result = send_email(
-            config.resend_api_key,
-            from_email=newsletter.get("from_email") or "",
-            to=recipients,
-            subject=newsletter.get("subject") or "",
-            html=newsletter_body_html(newsletter) or None,
-            text=newsletter_body_text(newsletter) or None,
-            client=client)
-    except SaasError as exc:
-        store.record_newsletter_send(
-            newsletter_id, site_id, "failed",
-            recipient_count=len(recipients), error=str(exc))
-        store.decide_newsletter(newsletter_id, "send_failed",
-                                decided_by=newsletter.get("decided_by") or "")
-        return False, str(exc)
-    resend_id = result.get("id") or ""
+    site = store.get_site(site_id) if hasattr(store, "get_site") else None
+    site_url = (site or {}).get("url") or ""
+    already_sent = store.newsletter_recipients_sent(newsletter_id)
+    eligible, excluded = [], 0
+    for addr in recipients:
+        key = str(addr).strip().lower()
+        if key in already_sent:
+            continue
+        sub = store.newsletter_subscriber(site_id, addr)
+        if sub is None or sub.get("status") != "consented":
+            excluded += 1
+            continue
+        eligible.append(addr)
+    if not eligible and not already_sent:
+        return False, (
+            "No recipient has a CASL consent record on file for this "
+            f"site ({excluded} excluded as unsubscribed or without "
+            "consent). Nothing was sent — compose a new draft and "
+            "attest consent for recipients who gave it.")
+    base_html = newsletter_body_html(newsletter)
+    base_text = newsletter_body_text(newsletter)
+    sent_now, last_resend_id = 0, ""
+    for addr in eligible:
+        unsub = unsubscribe_url(config, site_id, addr)
+        try:
+            result = send_email(
+                config.resend_api_key,
+                from_email=newsletter.get("from_email") or "",
+                to=[addr],
+                subject=newsletter.get("subject") or "",
+                html=(base_html + _footer_html(config, site_url, unsub))
+                     if base_html else None,
+                text=(base_text + _footer_text(config, site_url, unsub))
+                     if base_text else None,
+                headers={
+                    "List-Unsubscribe": f"<{unsub}>",
+                    "List-Unsubscribe-Post":
+                        "List-Unsubscribe=One-Click",
+                },
+                client=client)
+        except SaasError as exc:
+            total = len(already_sent) + sent_now
+            store.record_newsletter_send(
+                newsletter_id, site_id, "failed",
+                recipient_count=total, error=str(exc))
+            store.decide_newsletter(
+                newsletter_id, "send_failed",
+                decided_by=newsletter.get("decided_by") or "")
+            return False, (
+                f"Sent to {total} recipient(s), then stopped: {exc} "
+                "Retry sends only to the remaining recipients.")
+        last_resend_id = result.get("id") or ""
+        store.record_newsletter_recipient_send(
+            newsletter_id, addr, last_resend_id)
+        sent_now += 1
+    total = len(already_sent) + sent_now
     store.record_newsletter_send(
-        newsletter_id, site_id, "sent", resend_id=resend_id,
-        recipient_count=len(recipients))
-    store.mark_newsletter_sent(newsletter_id, resend_id)
-    return True, (f"Sent to {len(recipients)} recipient(s)"
-                  + (f" (Resend id {resend_id})." if resend_id else "."))
+        newsletter_id, site_id, "sent", resend_id=last_resend_id,
+        recipient_count=total)
+    store.mark_newsletter_sent(newsletter_id, last_resend_id)
+    message = f"Sent to {total} recipient(s)"
+    if excluded:
+        message += (f"; {excluded} excluded (unsubscribed or no "
+                    "consent record)")
+    message += (f" (Resend id {last_resend_id})."
+                if last_resend_id else ".")
+    return True, message
 
 
 # ---------------------------------------------------------------------------
@@ -289,13 +464,21 @@ def newsletter_section_html(store, config, account: dict, site: dict,
     site_id = site["id"]
     newsletters = store.list_newsletters(site_id)
     configured = config.resend_configured
-    status_line = (
-        "<p class='muted'>Email sending is ready — newsletters send "
-        "through Resend once you approve them.</p>" if configured else
-        "<p class='muted'>Email sending is not set up yet — the "
-        "operator still needs to add the Resend API key "
-        "(VENTORYN_RESEND_API_KEY) and restart. You can still draft "
-        "newsletters; nothing can send until then.</p>")
+    gate = casl_gate_message(config)
+    if not configured:
+        status_line = (
+            "<p class='muted'>Email sending is not set up yet — the "
+            "operator still needs to add the Resend API key "
+            "(VENTORYN_RESEND_API_KEY) and restart. You can still "
+            "draft newsletters; nothing can send until then.</p>")
+    elif gate:
+        status_line = f"<p class='muted'>{_esc(gate)}</p>"
+    else:
+        status_line = (
+            "<p class='muted'>Email sending is ready — newsletters "
+            "send through Resend once you approve them, only to "
+            "recipients with a consent record who have not "
+            "unsubscribed.</p>")
     rows = ""
     for n in newsletters:
         recipients = n.get("recipients") or []
@@ -340,14 +523,19 @@ def newsletter_section_html(store, config, account: dict, site: dict,
         "<label for='nl_from'>From (must be on a domain verified in Resend)</label>"
         "<input type='email' id='nl_from' name='from_email' required "
         "placeholder='news@yoursite.com'>"
-        "<label for='nl_recipients'>Recipients — one email per line (only these "
-        "addresses ever receive it)</label>"
+        "<label for='nl_recipients'>Recipients — one email per line (only "
+        "these addresses ever receive it, and only with consent on "
+        "record)</label>"
         "<textarea id='nl_recipients' name='recipients' required "
         "placeholder='reader@example.com'></textarea>"
+        "<label><input type='checkbox' name='consent_attested' "
+        "value='1' required> " + _esc(CONSENT_ATTESTATION) + "</label>"
         "<p><button class='btn' type='submit'>Save draft</button> "
         "<button class='btn' type='submit' "
         f"formaction='/websites/sites/{_esc(site_id)}/newsletters/generate'>"
         "Generate from website</button></p></form>"
         "<p class='muted'>Nothing is sent until you click Approve &amp; "
-        "send on a draft — and sending needs the Resend key set up first.</p>"
+        "send on a draft. Every message carries the sender's postal "
+        "address and an unsubscribe link; anyone who unsubscribes is "
+        "suppressed for this site permanently.</p>"
         f"<h4>Newsletters</h4>{rows}</div>")

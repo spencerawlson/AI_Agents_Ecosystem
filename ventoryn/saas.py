@@ -260,6 +260,19 @@ class SaasConfig:
     #: choice. Empty means "not configured": newsletter sending
     #: refuses honestly instead of failing or faking a send.
     resend_api_key: str = ""
+    #: CASL identification for newsletter sending. The operator's
+    #: legal sender name + postal mailing address
+    #: (VENTORYN_NEWSLETTER_SENDER_NAME /
+    #: VENTORYN_NEWSLETTER_POSTAL_ADDRESS) are printed in every
+    #: newsletter footer. Empty postal address = sending is HARD
+    #: GATED (fail closed) until the operator sets it — CASL
+    #: requires a mailing address in every commercial message.
+    newsletter_sender_name: str = "Axionory"
+    newsletter_postal_address: str = ""
+    #: Secret signing per-recipient unsubscribe links. Reuses
+    #: VENTORYN_TOKEN_KEY. Empty = sending hard-gated: an
+    #: unsubscribe link that cannot be verified must never ship.
+    newsletter_unsubscribe_secret: str = ""
     #: Social publishing is DISABLED BY DEFAULT. The operator turns it
     #: on (VENTORYN_SOCIAL_PUBLISHING_ENABLED=1) only when the
     #: provider apps are registered, reviewed, and ready. The
@@ -352,6 +365,13 @@ class SaasConfig:
             shopify_client_id=env.get("VENTORYN_SHOPIFY_CLIENT_ID", ""),
             shopify_client_secret=env.get("VENTORYN_SHOPIFY_CLIENT_SECRET", ""),
             resend_api_key=env.get("VENTORYN_RESEND_API_KEY", ""),
+            newsletter_sender_name=env.get(
+                "VENTORYN_NEWSLETTER_SENDER_NAME", "Axionory").strip()
+                or "Axionory",
+            newsletter_postal_address=env.get(
+                "VENTORYN_NEWSLETTER_POSTAL_ADDRESS", "").strip(),
+            newsletter_unsubscribe_secret=env.get(
+                "VENTORYN_TOKEN_KEY", ""),
             social_publishing_enabled=env.get(
                 "VENTORYN_SOCIAL_PUBLISHING_ENABLED", "") == "1",
             meta_business_verified=env.get(
@@ -470,6 +490,16 @@ class SaasConfig:
         means "not configured" — newsletter sending refuses honestly
         instead of failing or faking a send."""
         return bool(self.resend_api_key and self.resend_api_key.strip())
+
+    @property
+    def newsletter_casl_configured(self) -> bool:
+        """True only when CASL identification + unsubscribe signing
+        are configured: postal mailing address, sender name, and
+        the unsubscribe-link secret. False = newsletter sending is
+        hard-gated (drafting still works)."""
+        return bool(self.newsletter_postal_address.strip()
+                    and self.newsletter_sender_name.strip()
+                    and self.newsletter_unsubscribe_secret.strip())
 
 
 def default_saas_db_path() -> Path | None:
@@ -805,6 +835,34 @@ CREATE TABLE IF NOT EXISTS saas_newsletter_sends (
     recipient_count INTEGER NOT NULL DEFAULT 0,
     error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS saas_newsletter_subscribers (
+    site_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'consented',
+    consent_source TEXT NOT NULL DEFAULT '',
+    consent_at TEXT,
+    unsubscribed_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (site_id, email)
+);
+CREATE TABLE IF NOT EXISTS saas_newsletter_consent_log (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    event TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    recorded_by TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS saas_newsletter_recipient_sends (
+    newsletter_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    status TEXT NOT NULL,
+    resend_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (newsletter_id, email)
 );
 CREATE TABLE IF NOT EXISTS saas_meta_deletions (
     code TEXT PRIMARY KEY,
@@ -3722,6 +3780,132 @@ class SaasStore:
                 "SELECT * FROM saas_newsletter_sends WHERE newsletter_id = ?"
                 " ORDER BY created_at, rowid", (newsletter_id,)).fetchall()
         return [_row_dict(r) for r in rows]
+    # -- newsletter CASL consent / suppression ---------------------------
+    # CASL puts the burden of proving consent on the sender, so every
+    # consent and every unsubscribe is an append-only log row, and the
+    # current state lives in saas_newsletter_subscribers. An
+    # unsubscribe (suppression) always wins: a later tenant
+    # attestation never resurrects a suppressed address.
+    @staticmethod
+    def _norm_email(email: str) -> str:
+        return str(email or "").strip().lower()
+
+    def _log_consent_event(self, site_id, email, event, source,
+                           recorded_by, detail):
+        self._conn.execute(
+            "INSERT INTO saas_newsletter_consent_log (id, site_id,"
+            " email, event, source, recorded_by, detail, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (_new_id(), site_id, email, event, source, recorded_by,
+             detail[:500], _iso(_now())))
+
+    def record_newsletter_consent(self, site_id: str, email: str, *,
+                                  source: str, recorded_by: str = "",
+                                  detail: str = "") -> bool:
+        """Record consent for one recipient. Returns False (and logs
+        the blocked attempt) when the address has unsubscribed —
+        suppression is never overridden by an attestation."""
+        email = self._norm_email(email)
+        if not email:
+            return False
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT status FROM saas_newsletter_subscribers"
+                " WHERE site_id = ? AND email = ?",
+                (site_id, email)).fetchone()
+            if row is not None and row[0] == "unsubscribed":
+                self._log_consent_event(
+                    site_id, email, "consent_blocked_suppressed",
+                    source, recorded_by, detail)
+                return False
+            now = _iso(_now())
+            self._conn.execute(
+                "INSERT INTO saas_newsletter_subscribers (site_id,"
+                " email, status, consent_source, consent_at,"
+                " unsubscribed_at, updated_at)"
+                " VALUES (?, ?, 'consented', ?, ?, NULL, ?)"
+                " ON CONFLICT(site_id, email) DO UPDATE SET"
+                " status = 'consented', consent_source = excluded."
+                "consent_source, consent_at = excluded.consent_at,"
+                " updated_at = excluded.updated_at",
+                (site_id, email, source, now, now))
+            self._log_consent_event(site_id, email, "consent", source,
+                                    recorded_by, detail)
+        return True
+
+    def unsubscribe_newsletter_recipient(self, site_id: str,
+                                         email: str, *,
+                                         source: str = "unsubscribe_link"
+                                         ) -> bool:
+        """Suppress one address for this site, effective immediately.
+        Works even with no prior consent row (the suppression itself
+        is the record)."""
+        email = self._norm_email(email)
+        if not email:
+            return False
+        with self._lock, self._conn:
+            now = _iso(_now())
+            self._conn.execute(
+                "INSERT INTO saas_newsletter_subscribers (site_id,"
+                " email, status, consent_source, consent_at,"
+                " unsubscribed_at, updated_at)"
+                " VALUES (?, ?, 'unsubscribed', '', NULL, ?, ?)"
+                " ON CONFLICT(site_id, email) DO UPDATE SET"
+                " status = 'unsubscribed',"
+                " unsubscribed_at = excluded.unsubscribed_at,"
+                " updated_at = excluded.updated_at",
+                (site_id, email, now, now))
+            self._log_consent_event(site_id, email, "unsubscribe",
+                                    source, "", "")
+        return True
+
+    def newsletter_subscriber(self, site_id: str,
+                              email: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM saas_newsletter_subscribers"
+                " WHERE site_id = ? AND email = ?",
+                (site_id, self._norm_email(email))).fetchone()
+        return _row_dict(row) if row else None
+
+    def newsletter_consent_log(self, site_id: str,
+                               email: str | None = None) -> list[dict]:
+        with self._lock:
+            if email:
+                rows = self._conn.execute(
+                    "SELECT * FROM saas_newsletter_consent_log"
+                    " WHERE site_id = ? AND email = ?"
+                    " ORDER BY created_at, rowid",
+                    (site_id, self._norm_email(email))).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM saas_newsletter_consent_log"
+                    " WHERE site_id = ? ORDER BY created_at, rowid",
+                    (site_id,)).fetchall()
+        return [_row_dict(r) for r in rows]
+
+    def record_newsletter_recipient_send(self, newsletter_id: str,
+                                         email: str, resend_id: str
+                                         ) -> None:
+        """Per-recipient send record so a retry after a partial
+        failure never re-sends to someone who already got it."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO"
+                " saas_newsletter_recipient_sends (newsletter_id,"
+                " email, status, resend_id, created_at)"
+                " VALUES (?, ?, 'sent', ?, ?)",
+                (newsletter_id, self._norm_email(email), resend_id,
+                 _iso(_now())))
+
+    def newsletter_recipients_sent(self, newsletter_id: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT email FROM saas_newsletter_recipient_sends"
+                " WHERE newsletter_id = ? AND status = 'sent'",
+                (newsletter_id,)).fetchall()
+        return {r[0] for r in rows}
+
     # -- publishing queue (Gap 6) -----------------------------------------
     def enqueue_publishing_item(self, site_id: str, draft_id: str,
                                 channel: str, reason: str) -> dict | None:

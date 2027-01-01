@@ -71,10 +71,16 @@ class FakeResend:
         return _FakeResponse(self.status, self.payload)
 
 
-def _app_with(resend=False):
+POSTAL = "123 Test Street, Montreal, QC H1N 1A1"
+
+
+def _app_with(resend=False, casl=True):
     store, config = operator_store_and_config()
     if resend:
         config.resend_api_key = FAKE_KEY
+    if casl:
+        config.newsletter_postal_address = POSTAL
+        config.newsletter_unsubscribe_secret = "test-unsub-secret"
     app = create_app(registry=BusinessRegistry(),
                      ledger=Ledger(),
                      approvals=ApprovalGate(),
@@ -98,6 +104,9 @@ def _seed_draft(store, account, site, **over):
     kw = {"subject": "News from Ada", "body_text": "Hello readers.",
           "from_email": FROM, "recipients": list(TO)}
     kw.update(over)
+    newsletters.attest_recipient_consent(
+        store, site["id"], kw["recipients"],
+        recorded_by=account["email"])
     return store.create_newsletter(site["id"], account["id"], **kw)
 
 
@@ -271,7 +280,9 @@ def test_send_after_approval_succeeds_and_second_send_refuses():
         store, config, account, site["id"], draft["id"], client=fake)
     assert ok is True
     assert "Sent to 2 recipient(s)" in message
-    assert len(fake.calls) == 1
+    assert len(fake.calls) == 2
+    assert [c["json"]["to"] for c in fake.calls] == [
+        ["reader@example.com"], ["friend@example.com"]]
     sent = store.get_newsletter(draft["id"])
     assert sent["status"] == "sent"
     assert sent["resend_id"] == "re_fake123"
@@ -282,7 +293,7 @@ def test_send_after_approval_succeeds_and_second_send_refuses():
     ok, message = newsletters.send_newsletter(
         store, config, account, site["id"], draft["id"], client=fake)
     assert ok is False and "already sent" in message
-    assert len(fake.calls) == 1
+    assert len(fake.calls) == 2
 
 
 def test_send_failure_recorded_and_retryable():
@@ -387,7 +398,8 @@ def test_compose_draft_route_creates_draft_only(monkeypatch):
     resp = client.post(f"/websites/sites/{site['id']}/newsletters",
                        data={"subject": "Hello", "body_text": "Body.",
                              "from_email": FROM,
-                             "recipients": "reader@example.com"},
+                             "recipients": "reader@example.com",
+                             "consent_attested": "1"},
                        follow_redirects=False)
     assert resp.status_code == 303
     drafts = store.list_newsletters(site["id"])
@@ -421,7 +433,8 @@ def test_generate_route_uses_fake_llm(monkeypatch):
             site, llm=fake_llm, inventory=_fake_inventory()))
     resp = client.post(f"/websites/sites/{site['id']}/newsletters/generate",
                        data={"from_email": FROM,
-                             "recipients": "reader@example.com"},
+                             "recipients": "reader@example.com",
+                             "consent_attested": "1"},
                        follow_redirects=False)
     assert resp.status_code == 303
     drafts = store.list_newsletters(site["id"])
@@ -458,16 +471,17 @@ def test_approve_route_sends_when_configured(monkeypatch):
         data={"totp_code": fresh_totp_code(store, account["id"])})
     assert resp.status_code == 200
     assert "Sent to 2 recipient(s)" in resp.text
-    assert len(fake.calls) == 1
+    assert len(fake.calls) == 2
     assert store.get_newsletter(draft["id"])["status"] == "sent"
 
 
 def _send_via_fake(fake, api_key, *, from_email, to, subject,
-                   html=None, text=None, client=None):
+                   html=None, text=None, client=None, headers=None):
     """Run the real adapter's validation against the fake transport."""
     from ventoryn.resend_email import send_email as real_send
     return real_send(api_key, from_email=from_email, to=to,
-                     subject=subject, html=html, text=text, client=fake)
+                     subject=subject, html=html, text=text,
+                     client=fake, headers=headers)
 
 
 def test_approve_route_wrong_account_is_404():
@@ -508,3 +522,180 @@ def test_approvals_queue_lists_pending_newsletter():
     assert "Email newsletter" in resp.text
     assert "News from Ada" in resp.text
     assert "Approve &amp; send" in resp.text
+
+
+# ---------------------------------------------------------------------------
+# CASL gate / consent / suppression / unsubscribe
+# ---------------------------------------------------------------------------
+
+def test_casl_gate_blocks_send_without_postal_address():
+    _app, store, config = _app_with(resend=True, casl=False)
+    account = store.create_account("google-sub-ada", CUSTOMER[0], "Ada")
+    site = _seed_site(store, account)
+    draft = _seed_draft(store, account, site)
+    newsletters.approve_newsletter(store, draft["id"],
+                                   decided_by=CUSTOMER[0])
+    fake = FakeResend()
+    ok, message = newsletters.send_newsletter(
+        store, config, account, site["id"], draft["id"], client=fake)
+    assert ok is False
+    assert "paused for CASL compliance" in message
+    assert "VENTORYN_NEWSLETTER_POSTAL_ADDRESS" in message
+    assert fake.calls == []
+    assert store.get_newsletter(draft["id"])["status"] == "approved"
+
+
+def test_site_page_shows_casl_gate_when_postal_missing():
+    app, store, _config = _app_with(resend=True, casl=False)
+    client, account = _customer_client(app, store)
+    site = _seed_site(store, account)
+    resp = client.get(f"/websites/sites/{site['id']}")
+    assert resp.status_code == 200
+    assert "paused for CASL compliance" in resp.text
+    assert "consent_attested" in resp.text
+
+
+def test_send_without_consent_record_refuses():
+    _app, store, config = _app_with(resend=True)
+    account = store.create_account("google-sub-ada", CUSTOMER[0], "Ada")
+    site = _seed_site(store, account)
+    draft = store.create_newsletter(
+        site["id"], account["id"], subject="Hi", body_text="Body.",
+        from_email=FROM, recipients=["noconsent@example.com"])
+    newsletters.approve_newsletter(store, draft["id"],
+                                   decided_by=CUSTOMER[0])
+    fake = FakeResend()
+    ok, message = newsletters.send_newsletter(
+        store, config, account, site["id"], draft["id"], client=fake)
+    assert ok is False and "consent record" in message
+    assert fake.calls == []
+
+
+def test_unsubscribed_recipient_suppressed_and_never_resurrected():
+    _app, store, config = _app_with(resend=True)
+    account = store.create_account("google-sub-ada", CUSTOMER[0], "Ada")
+    site = _seed_site(store, account)
+    draft = _seed_draft(store, account, site)
+    store.unsubscribe_newsletter_recipient(site["id"], TO[0])
+    # A fresh attestation cannot resurrect a suppressed address.
+    suppressed = newsletters.attest_recipient_consent(
+        store, site["id"], TO, recorded_by=CUSTOMER[0])
+    assert suppressed == [TO[0]]
+    newsletters.approve_newsletter(store, draft["id"],
+                                   decided_by=CUSTOMER[0])
+    fake = FakeResend()
+    ok, message = newsletters.send_newsletter(
+        store, config, account, site["id"], draft["id"], client=fake)
+    assert ok is True
+    assert "Sent to 1 recipient(s)" in message
+    assert "1 excluded" in message
+    assert [c["json"]["to"] for c in fake.calls] == [[TO[1]]]
+    events = [e["event"] for e in store.newsletter_consent_log(site["id"])]
+    assert "unsubscribe" in events
+    assert "consent_blocked_suppressed" in events
+
+
+def test_every_message_carries_casl_footer_and_unsubscribe_headers():
+    _app, store, config = _app_with(resend=True)
+    account = store.create_account("google-sub-ada", CUSTOMER[0], "Ada")
+    site = _seed_site(store, account)
+    draft = _seed_draft(store, account, site,
+                        recipients=["reader@example.com"])
+    newsletters.approve_newsletter(store, draft["id"],
+                                   decided_by=CUSTOMER[0])
+    fake = FakeResend()
+    ok, _message = newsletters.send_newsletter(
+        store, config, account, site["id"], draft["id"], client=fake)
+    assert ok is True and len(fake.calls) == 1
+    body = fake.calls[0]["json"]
+    url = newsletters.unsubscribe_url(config, site["id"],
+                                      "reader@example.com")
+    assert POSTAL in body["text"] and POSTAL in body["html"]
+    assert url in body["text"] and "Unsubscribe" in body["html"]
+    assert body["headers"]["List-Unsubscribe"] == f"<{url}>"
+    assert body["headers"]["List-Unsubscribe-Post"] == \
+        "List-Unsubscribe=One-Click"
+
+
+def test_unsubscribe_link_get_confirms_post_suppresses():
+    app, store, config = _app_with(resend=True)
+    client, account = _customer_client(app, store)
+    site = _seed_site(store, account)
+    newsletters.attest_recipient_consent(
+        store, site["id"], ["reader@example.com"],
+        recorded_by=account["email"])
+    url = newsletters.unsubscribe_url(config, site["id"],
+                                      "reader@example.com")
+    path = url.split("testserver", 1)[1]
+    resp = client.get(path)
+    assert resp.status_code == 200 and "Unsubscribe" in resp.text
+    # GET alone (scanner prefetch) must not unsubscribe.
+    assert store.newsletter_subscriber(
+        site["id"], "reader@example.com")["status"] == "consented"
+    resp = client.post(path, data={"List-Unsubscribe": "One-Click"})
+    assert resp.status_code == 200 and "unsubscribed" in resp.text
+    assert store.newsletter_subscriber(
+        site["id"], "reader@example.com")["status"] == "unsubscribed"
+    bad = client.post(path.replace("token=", "token=x"))
+    assert bad.status_code == 400
+
+
+def test_compose_without_attestation_stores_nothing():
+    app, store, _config = _app_with(resend=True)
+    client, account = _customer_client(app, store)
+    site = _seed_site(store, account)
+    resp = client.post(f"/websites/sites/{site['id']}/newsletters",
+                       data={"subject": "Hello", "body_text": "Body.",
+                             "from_email": FROM,
+                             "recipients": "reader@example.com"})
+    assert resp.status_code == 400
+    assert "consent" in resp.text.lower()
+    assert store.list_newsletters(site["id"]) == []
+    assert store.newsletter_consent_log(site["id"]) == []
+
+
+def test_compose_with_suppressed_recipient_refused():
+    app, store, _config = _app_with(resend=True)
+    client, account = _customer_client(app, store)
+    site = _seed_site(store, account)
+    store.unsubscribe_newsletter_recipient(site["id"],
+                                           "reader@example.com")
+    resp = client.post(f"/websites/sites/{site['id']}/newsletters",
+                       data={"subject": "Hello", "body_text": "Body.",
+                             "from_email": FROM,
+                             "recipients": "reader@example.com",
+                             "consent_attested": "1"})
+    assert resp.status_code == 400
+    assert "unsubscribed" in resp.text
+    assert store.list_newsletters(site["id"]) == []
+
+
+def test_partial_failure_retry_skips_already_sent():
+    _app, store, config = _app_with(resend=True)
+    account = store.create_account("google-sub-ada", CUSTOMER[0], "Ada")
+    site = _seed_site(store, account)
+    draft = _seed_draft(store, account, site)
+    newsletters.approve_newsletter(store, draft["id"],
+                                   decided_by=CUSTOMER[0])
+
+    class FailSecond(FakeResend):
+        def post(self, url, json=None, headers=None):
+            if self.calls:
+                self.calls.append({"url": url, "json": json,
+                                   "headers": headers})
+                return _FakeResponse(
+                    500, {"error": {"message": "provider down"}})
+            return super().post(url, json=json, headers=headers)
+
+    ok, message = newsletters.send_newsletter(
+        store, config, account, site["id"], draft["id"],
+        client=FailSecond())
+    assert ok is False and "Sent to 1 recipient(s)" in message
+    assert store.get_newsletter(draft["id"])["status"] == "send_failed"
+    store.decide_newsletter(draft["id"], "approved",
+                            decided_by=CUSTOMER[0])
+    good = FakeResend()
+    ok, message = newsletters.send_newsletter(
+        store, config, account, site["id"], draft["id"], client=good)
+    assert ok is True and "Sent to 2 recipient(s)" in message
+    assert [c["json"]["to"] for c in good.calls] == [[TO[1]]]
